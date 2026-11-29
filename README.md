@@ -253,6 +253,7 @@ automated agents are in [AGENTS.md](AGENTS.md).
 | `src/auroralm/readiness_gate.py` | Two-gate readiness audit before state-conditioned experiments |
 | `artifacts/aurora_bpe_8192_v1/` | Versioned tokenizer artefact |
 | `scripts/check_commit.py` | Commit-subject check used by CI and the commit hook |
+| `scripts/venv_hook.py` | Runs local git hook tools from `.venv` regardless of `PATH` |
 | `tests/` | Test suite, including the repository-structure and commit-policy checks |
 | `tests/test_smoke.py` | Ten model and architecture checks |
 | `tests/test_tokenizer.py` | Nine tokenizer contract checks |
