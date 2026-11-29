@@ -42,7 +42,7 @@ if len(STATE_DIMENSIONS) != EMOTION_COUNT:
         f"got {len(STATE_DIMENSIONS)}."
     )
 
-# Thalamic activation scores are non-negative and are scaled by a single
+# Effective state values are non-negative and are scaled by a single
 # calibration ceiling (see state_schema.normalised_values), not per-dimension
 # min/max. Every dimension therefore shares the same post-normalisation range.
 STATE_RANGES: dict[str, tuple[float, float]] = {
@@ -53,10 +53,15 @@ STATE_RANGES: dict[str, tuple[float, float]] = {
 STATE_DEFAULTS: dict[str, float] = {name: 0.0 for name in STATE_DIMENSIONS}
 
 # Frozen from a privacy-safe aggregate calibration using the maximum observed
-# positive activation with no clipping. The public receipt is tracked at
-# calibration/activation_calibration_v2.json. Any later score above this value
-# must fail closed and trigger explicit recalibration.
-ACTIVATION_CEILING: float = 0.88
+# positive effective value with no clipping, over aurora-state-171-effective/v4
+# captures (19,649 records, frozen 2026-11-14). The public receipt is tracked
+# at calibration/activation_calibration_v3.json and this is its exact value;
+# the readiness gate compares the two. Any later score above this value must
+# fail closed and trigger explicit recalibration.
+#
+# The earlier receipts (v1, v2; ceiling 0.88) were measured on
+# aurora-state-171/v1 raw activations and do not apply to this schema.
+ACTIVATION_CEILING: float = 0.6755945865328331
 
 
 # ---------------------------------------------------------------------------

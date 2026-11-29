@@ -27,6 +27,7 @@ from auroralm.config import ACTIVATION_CEILING
 from auroralm.state_schema import (
     SCHEMA_FINGERPRINT,
     SCHEMA_VERSION,
+    STATE_SOURCE,
     AuroraState171,
 )
 
@@ -35,7 +36,7 @@ DEFAULT_CALIBRATION_MANIFEST = (
     # src/auroralm/ -> project root, where calibration/ is versioned.
     Path(__file__).resolve().parents[2]
     / "calibration"
-    / "activation_calibration_v2.json"
+    / "activation_calibration_v3.json"
 )
 SCORECARD_FORMAT_VERSION = 1
 RECENT_EVALUATIONS = 5
@@ -500,8 +501,8 @@ def evaluate_state_material_gate(
                         if not isinstance(state_record, Mapping):
                             raise ValueError("Aurora state is missing")
                         state = AuroraState171.from_record(state_record)
-                        if state.source != "thalamus":
-                            raise ValueError("state source is not thalamus")
+                        if state.source != STATE_SOURCE:
+                            raise ValueError(f"state source is not {STATE_SOURCE}")
                         if row.get("timestamp") != state.captured_at:
                             raise ValueError(
                                 "turn/state capture timestamps do not match"
