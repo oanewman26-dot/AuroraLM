@@ -1,8 +1,11 @@
 # Local quality gate, shared with the Aurora repository (its
 # docs/REPO_ALIGNMENT_PLAN.md, Phase 4).
 #
-# The hooks run the tools listed in requirements.txt from the active
-# virtual environment, so a commit is checked by the same versions as CI.
+# The hooks run the tools listed in requirements.txt from the project's .venv,
+# so a commit is checked by the same versions as CI. They go through
+# scripts/venv_hook.py, which picks .venv's interpreter whatever PATH says: a
+# bare `python -m ruff` found a system Python without ruff or mypy whenever
+# .venv was not first on PATH, and rejected the commit or push.
 # Install once per clone:
 #
 #     python -m pip install -r requirements.txt
@@ -36,33 +39,33 @@ repos:
 
       - id: ruff-format
         name: ruff format
-        entry: python -m ruff format --force-exclude
+        entry: python -m scripts.venv_hook ruff format --force-exclude
         language: system
         files: \.pyi?$
 
       - id: ruff-check
         name: ruff check
         # Reports only; fix findings by hand or with `ruff check --fix`.
-        entry: python -m ruff check --force-exclude
+        entry: python -m scripts.venv_hook ruff check --force-exclude
         language: system
         files: \.pyi?$
 
       - id: mypy
         name: mypy
-        entry: python -m mypy
+        entry: python -m scripts.venv_hook mypy
         language: system
         files: \.pyi?$
         pass_filenames: false
 
       - id: compileall
         name: compile python sources
-        entry: python -m compileall -q
+        entry: python -m scripts.venv_hook compileall -q
         language: system
         files: \.pyi?$
 
       - id: pytest
         name: pytest
-        entry: python -m pytest -q
+        entry: python -m scripts.venv_hook pytest -q
         language: system
         pass_filenames: false
         always_run: true
