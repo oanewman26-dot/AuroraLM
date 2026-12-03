@@ -7,14 +7,33 @@ from pathlib import Path
 
 import torch
 
-from auroralm.config import AuroraLMConfig
+from auroralm.config import (
+    ACTIVATION_CEILING,
+    REGULATOR_NAMES,
+    AuroraLMConfig,
+)
+from auroralm.readiness_gate import (
+    AUDIT_FORMAT_VERSION,
+    evaluate_state_material_gate,
+)
+from auroralm.state_schema import (
+    EMOTION_COUNT,
+    SCHEMA_FINGERPRINT,
+    SCHEMA_VERSION,
+    STATE_SOURCE,
+)
 from auroralm.tokenizer import AuroraTokenizer
 from auroralm.train import (
+    DEFAULT_STATE_MIX_RATIO,
+    STATE_CONDITIONED_MIX_MODE,
     ContractError,
     DeterministicBatchSampler,
     TrainingSettings,
     build_packed_dataset,
+    build_shuffled_state_indices,
+    build_stateful_dataset,
     format_progress,
+    is_stateful_microstep,
     learning_rate_for_step,
     load_training_contracts,
     run_training,
@@ -430,6 +449,428 @@ class TestTrainingPipeline(unittest.TestCase):
                 resumed["initialization"]["source_completed_steps"],
                 1,
             )
+
+    def test_state_mix_schedule_is_exact_20_80(self):
+        flags = [
+            is_stateful_microstep(step, DEFAULT_STATE_MIX_RATIO) for step in range(25)
+        ]
+        self.assertEqual(sum(flags), 5)
+        self.assertEqual(flags[:5], [False, False, False, False, True])
+
+    def test_shuffled_state_indices_derange_distinct_states(self):
+        keys = ["alpha", "alpha", "beta", "beta", "gamma"]
+        first = build_shuffled_state_indices(keys, seed=42)
+        second = build_shuffled_state_indices(keys, seed=42)
+        self.assertEqual(first, second)
+        self.assertEqual(sorted(first), list(range(len(keys))))
+        for idx, mapped in enumerate(first):
+            self.assertNotEqual(keys[idx], keys[mapped])
+
+    def test_state_conditioned_mix_requires_passing_readiness_report(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (
+                dataset_dir,
+                tokenizer_dir,
+                conditioned_config,
+                report_path,
+            ) = _write_state_conditioned_fixture(root)
+            mix_settings = _tiny_settings(
+                training_mode=STATE_CONDITIONED_MIX_MODE,
+                state_mix_ratio=DEFAULT_STATE_MIX_RATIO,
+            )
+
+            with self.assertRaisesRegex(
+                ContractError,
+                "requires a passing readiness gate report",
+            ):
+                run_training(
+                    model_config=conditioned_config,
+                    dataset_dir=dataset_dir,
+                    tokenizer_dir=tokenizer_dir,
+                    run_dir=root / "no_report",
+                    settings=mix_settings,
+                    device=torch.device("cpu"),
+                    eval_every=1,
+                    eval_batches=2,
+                    checkpoint_every=1,
+                )
+
+            blocked_report = json.loads(report_path.read_text(encoding="utf-8"))
+            blocked_report["gate_1"]["status"] = "PENDING"
+            blocked_report["decision"]["status"] = "BLOCKED"
+            blocked_report["decision"]["state_conditioned_training_authorised"] = False
+            blocked_path = root / "blocked_readiness.json"
+            _write_json(blocked_path, blocked_report)
+
+            with self.assertRaisesRegex(ContractError, "Gate 1 is not PASS"):
+                load_training_contracts(
+                    dataset_dir,
+                    tokenizer_dir,
+                    conditioned_config,
+                    training_mode=STATE_CONDITIONED_MIX_MODE,
+                    readiness_report_path=blocked_path,
+                )
+
+            above_ceiling_root = root / "above_ceiling"
+            (
+                bad_dataset_dir,
+                bad_tok_dir,
+                _,
+                _,
+            ) = _write_state_conditioned_fixture(
+                above_ceiling_root,
+                override_emotion_value=ACTIVATION_CEILING + 0.01,
+                build_report=False,
+            )
+            tokenizer = AuroraTokenizer.load(bad_tok_dir)
+            with self.assertRaisesRegex(
+                ContractError,
+                "violates state or calibration contract",
+            ):
+                build_stateful_dataset(
+                    bad_dataset_dir / "stateful_turns.jsonl",
+                    tokenizer,
+                    "train",
+                    context_length=conditioned_config.context_length,
+                )
+
+    def test_state_conditioned_mix_step_zero_parity_and_reproducible_resume(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (
+                dataset_dir,
+                tokenizer_dir,
+                conditioned_config,
+                report_path,
+            ) = _write_state_conditioned_fixture(root)
+            settings = _tiny_settings(
+                max_steps=5,
+                training_mode=STATE_CONDITIONED_MIX_MODE,
+                state_mix_ratio=DEFAULT_STATE_MIX_RATIO,
+            )
+            device = torch.device("cpu")
+
+            run_a_dir = root / "run_a"
+            run_a = run_training(
+                model_config=conditioned_config,
+                dataset_dir=dataset_dir,
+                tokenizer_dir=tokenizer_dir,
+                run_dir=run_a_dir,
+                settings=settings,
+                device=device,
+                eval_every=1,
+                eval_batches=4,
+                checkpoint_every=1,
+                readiness_report_path=report_path,
+            )
+
+            initial_ablation = run_a["initial_val_log_ppl"]
+            self.assertEqual(
+                initial_ablation["no_state"],
+                initial_ablation["correct_state"],
+            )
+            self.assertEqual(
+                initial_ablation["correct_state"],
+                initial_ablation["shuffled_state"],
+            )
+
+            run_b_dir = root / "run_b"
+            run_b = run_training(
+                model_config=conditioned_config,
+                dataset_dir=dataset_dir,
+                tokenizer_dir=tokenizer_dir,
+                run_dir=run_b_dir,
+                settings=settings,
+                device=device,
+                eval_every=1,
+                eval_batches=4,
+                checkpoint_every=1,
+                readiness_report_path=report_path,
+            )
+            self.assertEqual(
+                run_a["last_metrics"]["val_log_ppl"],
+                run_b["last_metrics"]["val_log_ppl"],
+            )
+
+            resumed_dir = root / "resumed"
+            run_training(
+                model_config=conditioned_config,
+                dataset_dir=dataset_dir,
+                tokenizer_dir=tokenizer_dir,
+                run_dir=resumed_dir,
+                settings=settings,
+                device=device,
+                eval_every=1,
+                eval_batches=4,
+                checkpoint_every=1,
+                stop_after_step=3,
+                readiness_report_path=report_path,
+            )
+            resumed = run_training(
+                model_config=conditioned_config,
+                dataset_dir=dataset_dir,
+                tokenizer_dir=tokenizer_dir,
+                run_dir=resumed_dir,
+                settings=settings,
+                device=device,
+                eval_every=1,
+                eval_batches=4,
+                checkpoint_every=1,
+                resume="latest",
+                readiness_report_path=report_path,
+            )
+
+            self.assertEqual(resumed["completed_steps"], 5)
+            self.assertEqual(
+                run_a["last_metrics"]["val_log_ppl"],
+                resumed["last_metrics"]["val_log_ppl"],
+            )
+            ckpt_a = torch.load(
+                run_a_dir / "step_00000005.pt",
+                map_location="cpu",
+                weights_only=False,
+            )
+            ckpt_resumed = torch.load(
+                resumed_dir / "step_00000005.pt",
+                map_location="cpu",
+                weights_only=False,
+            )
+            for name, expected in ckpt_a["model_state"].items():
+                self.assertTrue(
+                    torch.equal(expected, ckpt_resumed["model_state"][name]),
+                    name,
+                )
+
+            latest_payload = json.loads(
+                (run_a_dir / "latest.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(
+                set(latest_payload["val_log_ppl"]),
+                {"no_state", "correct_state", "shuffled_state"},
+            )
+
+    def test_state_conditioned_mix_learns_state_signal_and_control_ignores_state(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (
+                dataset_dir,
+                tokenizer_dir,
+                conditioned_config,
+                report_path,
+            ) = _write_state_conditioned_fixture(root)
+            device = torch.device("cpu")
+
+            base_dir = root / "dense_base"
+            run_training(
+                model_config=conditioned_config,
+                dataset_dir=dataset_dir,
+                tokenizer_dir=tokenizer_dir,
+                run_dir=base_dir,
+                settings=_tiny_settings(max_steps=1),
+                device=device,
+                eval_every=1,
+                eval_batches=2,
+                checkpoint_every=1,
+            )
+
+            pilot_settings = _tiny_settings(
+                max_steps=16,
+                max_lr=1e-2,
+                min_lr=5e-3,
+                training_mode=STATE_CONDITIONED_MIX_MODE,
+                state_mix_ratio=0.50,
+            )
+            pilot_result = run_training(
+                model_config=conditioned_config,
+                dataset_dir=dataset_dir,
+                tokenizer_dir=tokenizer_dir,
+                run_dir=root / "pilot_mix",
+                settings=pilot_settings,
+                device=device,
+                eval_every=16,
+                eval_batches=4,
+                checkpoint_every=16,
+                init_from=base_dir,
+                readiness_report_path=report_path,
+            )
+            pilot_ablation = pilot_result["last_metrics"]["val_log_ppl"]
+            self.assertLess(
+                pilot_ablation["correct_state"],
+                pilot_ablation["no_state"],
+            )
+            self.assertLess(
+                pilot_ablation["correct_state"],
+                pilot_ablation["shuffled_state"],
+            )
+
+            control_config = replace(
+                conditioned_config,
+                name="test_control_tiny",
+                state_size=0,
+                state_hidden_dim=0,
+            )
+            control_result = run_training(
+                model_config=control_config,
+                dataset_dir=dataset_dir,
+                tokenizer_dir=tokenizer_dir,
+                run_dir=root / "control_mix",
+                settings=pilot_settings,
+                device=device,
+                eval_every=16,
+                eval_batches=4,
+                checkpoint_every=16,
+                readiness_report_path=report_path,
+            )
+            control_ablation = control_result["last_metrics"]["val_log_ppl"]
+            self.assertEqual(
+                control_ablation["no_state"],
+                control_ablation["correct_state"],
+            )
+            self.assertEqual(
+                control_ablation["correct_state"],
+                control_ablation["shuffled_state"],
+            )
+
+
+def _state_conditioned_row(
+    *,
+    split: str,
+    session_id: str,
+    turn: int,
+    timestamp: str,
+    variant: int,
+    override_emotion_value: float | None = None,
+) -> dict:
+    values = [0.0] * EMOTION_COUNT
+    magnitude = (
+        override_emotion_value
+        if override_emotion_value is not None
+        else ACTIVATION_CEILING * 0.85
+    )
+    if variant == 0:
+        values[0] = magnitude
+        regulators = {name: 0.1 for name in REGULATOR_NAMES}
+        regulators["coherence"] = 0.9
+        regulators["dominant_valence"] = 0.6
+        output_text = "The garden is quiet."
+    else:
+        values[1] = magnitude
+        regulators = {name: 0.2 for name in REGULATOR_NAMES}
+        regulators["tension"] = 0.9
+        regulators["dominant_valence"] = -0.6
+        output_text = "Stars ✨ shine bright."
+
+    return {
+        "format_version": 1,
+        "record_id": f"{split}-{session_id}-{turn}",
+        "split": split,
+        "source": "aurora_session_logger",
+        "session_id": session_id,
+        "turn": turn,
+        "timestamp": timestamp,
+        "input_text": "Report status.",
+        "output_text": output_text,
+        "expressed": True,
+        "alignment_quality": "exact_turn_capture",
+        "aurora_state": {
+            "schema_version": SCHEMA_VERSION,
+            "schema_fingerprint": SCHEMA_FINGERPRINT,
+            "captured_at": timestamp,
+            "source": STATE_SOURCE,
+            "values": values,
+        },
+        "regulators": regulators,
+    }
+
+
+def _write_state_conditioned_fixture(
+    root: Path,
+    *,
+    override_emotion_value: float | None = None,
+    build_report: bool = True,
+) -> tuple[Path, Path, AuroraLMConfig, Path]:
+    dataset_dir, tokenizer_dir, base_config = _write_training_fixture(root)
+    conditioned_config = replace(
+        base_config,
+        name="test_conditioned_tiny",
+        context_length=16,
+        state_size=8,
+        state_hidden_dim=16,
+    )
+
+    stateful_rows = [
+        _state_conditioned_row(
+            split="train",
+            session_id="session-train-a",
+            turn=1,
+            timestamp="2026-11-15T00:00:01+00:00",
+            variant=0,
+            override_emotion_value=override_emotion_value,
+        ),
+        _state_conditioned_row(
+            split="train",
+            session_id="session-train-b",
+            turn=1,
+            timestamp="2026-11-15T00:00:02+00:00",
+            variant=1,
+        ),
+        _state_conditioned_row(
+            split="validation",
+            session_id="session-val-a",
+            turn=1,
+            timestamp="2026-11-15T00:00:03+00:00",
+            variant=0,
+        ),
+        _state_conditioned_row(
+            split="validation",
+            session_id="session-val-b",
+            turn=1,
+            timestamp="2026-11-15T00:00:04+00:00",
+            variant=1,
+        ),
+    ]
+    stateful_path = dataset_dir / "stateful_turns.jsonl"
+    stateful_path.write_text(
+        "".join(json.dumps(row, sort_keys=True) + "\n" for row in stateful_rows),
+        encoding="utf-8",
+    )
+    _write_json(
+        dataset_dir / "manifest.json",
+        {
+            "outputs": {
+                "documents.jsonl": _descriptor(dataset_dir / "documents.jsonl"),
+                "stateful_turns.jsonl": _descriptor(stateful_path),
+            }
+        },
+    )
+
+    report_path = root / "readiness_report.json"
+    if build_report:
+        gate_2 = evaluate_state_material_gate(
+            dataset_dir=dataset_dir,
+            activation_ceiling=ACTIVATION_CEILING,
+        )
+        assert gate_2["status"] == "PASS", gate_2
+        _write_json(
+            report_path,
+            {
+                "format_version": AUDIT_FORMAT_VERSION,
+                "test": "pre_state_conditioning_two_gate_readiness",
+                "gate_1": {
+                    "gate": "base_model_readiness",
+                    "status": "PASS",
+                },
+                "gate_2": gate_2,
+                "decision": {
+                    "state_ablation_authorised": True,
+                    "state_conditioned_training_authorised": True,
+                    "dense_base_pretraining_only": False,
+                    "status": "PASS",
+                },
+            },
+        )
+    return dataset_dir, tokenizer_dir, conditioned_config, report_path
 
 
 if __name__ == "__main__":

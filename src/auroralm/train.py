@@ -1,16 +1,22 @@
 """
-Deterministic dense-language-model training for AuroraLM's PILOT stage.
+Deterministic language-model training for AuroraLM's PILOT stage.
 
-This trainer intentionally uses only clean ``documents.jsonl`` records and
-passes ``aurora_state=None``. Exact state-conditioned training remains a later
-stage, after Aurora has captured enough state-aligned turns and the activation
-ceiling has been calibrated.
+Supports two contract-checked training modes:
+
+* ``dense_neutral_state`` (default): trains on clean ``documents.jsonl``
+  records only with ``aurora_state=None``.
+* ``state_conditioned_mix``: gated on a passing two-gate readiness report from
+  ``auroralm.readiness_gate``, mixes general ``documents.jsonl`` blocks (80% by
+  default) with calibrated ``stateful_turns.jsonl`` captures (20% by default),
+  and evaluates validation log perplexity across ``no_state``,
+  ``correct_state``, and ``shuffled_state`` ablations.
 
 The trainer binds every run and checkpoint to:
 
 * the complete model configuration and state-schema fingerprint;
 * the frozen tokenizer artifact fingerprint;
-* the dataset manifest and documents-file hashes;
+* the dataset manifest, documents-file, and (when conditioned) stateful-turn
+  and readiness-report hashes;
 * the packed-data statistics and optimisation settings.
 
 Example:
@@ -41,17 +47,47 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 
-from auroralm.config import PILOT, AuroraLMConfig
+from auroralm.config import (
+    ACTIVATION_CEILING,
+    CONTROL_PILOT,
+    PILOT,
+    REGULATOR_COUNT,
+    REGULATOR_NAMES,
+    AuroraLMConfig,
+)
+from auroralm.dataset import DatasetError, _validate_regulators, clean_text
 from auroralm.NN import AuroraLM
-from auroralm.tokenizer import AuroraTokenizer
+from auroralm.readiness_gate import (
+    AUDIT_FORMAT_VERSION,
+    ReadinessGateError,
+    evaluate_state_material_gate,
+)
+from auroralm.state_schema import EMOTION_COUNT, STATE_SOURCE, AuroraState171
+from auroralm.tokenizer import (
+    BOS_TOKEN_ID,
+    EOS_TOKEN_ID,
+    PAD_TOKEN_ID,
+    AuroraTokenizer,
+)
 
 TRAINER_FORMAT_VERSION = 1
 CHECKPOINT_FORMAT_VERSION = 1
 TRAINING_MODE = "dense_neutral_state"
+STATE_CONDITIONED_MIX_MODE = "state_conditioned_mix"
+SUPPORTED_TRAINING_MODES = (TRAINING_MODE, STATE_CONDITIONED_MIX_MODE)
+DEFAULT_STATE_MIX_RATIO = 0.20
+IGNORE_INDEX = -100
+_MIX_RATIO_SCALE = 1_000_000
+
+MODEL_CONFIG_PRESETS: dict[str, AuroraLMConfig] = {
+    "pilot": PILOT,
+    "control_pilot": CONTROL_PILOT,
+}
 
 DEFAULT_DATASET_DIR = Path("data/aurora_smollm_v1")
 DEFAULT_TOKENIZER_DIR = Path("artifacts/aurora_bpe_8192_v1")
 DOCUMENTS_FILENAME = "documents.jsonl"
+STATEFUL_TURNS_FILENAME = "stateful_turns.jsonl"
 DATASET_MANIFEST_FILENAME = "manifest.json"
 TOKENIZER_TRAINING_MANIFEST_FILENAME = "training_manifest.json"
 LATEST_CHECKPOINT_FILENAME = "latest.json"
@@ -82,6 +118,8 @@ class TrainingSettings:
     deterministic: bool
     max_train_documents: int | None
     max_validation_documents: int | None
+    training_mode: str = TRAINING_MODE
+    state_mix_ratio: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -93,6 +131,9 @@ class TrainingContracts:
     documents_sha256: str
     state_schema_version: str
     state_schema_fingerprint: str
+    stateful_turns_sha256: str | None = None
+    readiness_report_sha256: str | None = None
+    activation_ceiling: float | None = None
 
 
 @dataclass(frozen=True)
@@ -103,6 +144,16 @@ class PackedDataStats:
     blocks: int
     context_length: int
     trailing_tokens_dropped: int
+
+
+@dataclass(frozen=True)
+class StatefulDataStats:
+    split: str
+    examples: int
+    supervised_tokens: int
+    distinct_state_vectors: int
+    context_length: int
+    truncated_examples: int
 
 
 def sha256_file(path: Path) -> str:
@@ -178,6 +229,25 @@ def validate_settings(settings: TrainingSettings) -> None:
     ):
         if value is not None and value < 1:
             raise ValueError(f"{name} must be at least 1 when supplied.")
+    if settings.training_mode not in SUPPORTED_TRAINING_MODES:
+        raise ValueError(
+            f"Unsupported training_mode {settings.training_mode!r}; "
+            f"expected one of {SUPPORTED_TRAINING_MODES}."
+        )
+    if isinstance(settings.state_mix_ratio, bool) or not math.isfinite(
+        float(settings.state_mix_ratio)
+    ):
+        raise ValueError("state_mix_ratio must be a finite float.")
+    if settings.training_mode == TRAINING_MODE:
+        if settings.state_mix_ratio != 0.0:
+            raise ValueError(
+                "state_mix_ratio must be 0.0 when training_mode is dense_neutral_state."
+            )
+    elif not 0.0 < settings.state_mix_ratio <= 1.0:
+        raise ValueError(
+            "state_mix_ratio must be in (0.0, 1.0] when training_mode is "
+            "state_conditioned_mix."
+        )
 
 
 def resolve_device(requested: str) -> torch.device:
@@ -236,11 +306,118 @@ def _validate_file_descriptor(
     return actual_hash
 
 
+def validate_readiness_report(
+    readiness_report_path: Path | None,
+    *,
+    dataset_dir: Path,
+    expected_stateful_turns_sha256: str,
+) -> str:
+    if readiness_report_path is None:
+        raise ContractError(
+            "state_conditioned_mix requires a passing readiness gate report "
+            "(--readiness-report)."
+        )
+    report_path = Path(readiness_report_path)
+    if not report_path.is_file():
+        raise ContractError(f"Readiness gate report is missing: {report_path}")
+
+    report = _read_json(report_path)
+    if (
+        report.get("format_version") != AUDIT_FORMAT_VERSION
+        or report.get("test") != "pre_state_conditioning_two_gate_readiness"
+    ):
+        raise ContractError("Readiness gate report format or test identifier drifted.")
+
+    gate_1 = report.get("gate_1")
+    gate_2 = report.get("gate_2")
+    decision = report.get("decision")
+    if (
+        not isinstance(gate_1, Mapping)
+        or not isinstance(gate_2, Mapping)
+        or not isinstance(decision, Mapping)
+    ):
+        raise ContractError("Readiness gate report is missing gate or decision blocks.")
+
+    if gate_1.get("gate") != "base_model_readiness" or gate_1.get("status") != "PASS":
+        raise ContractError(
+            f"Readiness Gate 1 is not PASS (status={gate_1.get('status')!r})."
+        )
+    if (
+        gate_2.get("gate") != "state_material_readiness"
+        or gate_2.get("status") != "PASS"
+    ):
+        raise ContractError(
+            f"Readiness Gate 2 is not PASS (status={gate_2.get('status')!r})."
+        )
+    if (
+        decision.get("status") != "PASS"
+        or decision.get("state_conditioned_training_authorised") is not True
+        or decision.get("state_ablation_authorised") is not True
+    ):
+        raise ContractError(
+            "Readiness gate decision does not authorise state-conditioned training."
+        )
+
+    stateful_turns_info = gate_2.get("stateful_turns")
+    if (
+        not isinstance(stateful_turns_info, Mapping)
+        or stateful_turns_info.get("manifest_descriptor_valid") is not True
+        or stateful_turns_info.get("sha256") != expected_stateful_turns_sha256
+    ):
+        raise ContractError(
+            "Readiness Gate 2 stateful_turns digest does not match dataset_dir."
+        )
+
+    calibration_info = gate_2.get("calibration")
+    if (
+        not isinstance(calibration_info, Mapping)
+        or calibration_info.get("config_value_valid") is not True
+        or calibration_info.get("manifest_valid") is not True
+        or calibration_info.get("config_activation_ceiling") != ACTIVATION_CEILING
+    ):
+        raise ContractError(
+            "Readiness Gate 2 calibration ceiling does not match ACTIVATION_CEILING."
+        )
+
+    manifest_path_raw = calibration_info.get("manifest_path")
+    calibration_manifest_path = (
+        Path(manifest_path_raw) if isinstance(manifest_path_raw, str) else None
+    )
+    try:
+        live_gate_2 = evaluate_state_material_gate(
+            dataset_dir=dataset_dir,
+            calibration_manifest_path=calibration_manifest_path,
+            activation_ceiling=ACTIVATION_CEILING,
+        )
+    except ReadinessGateError as exc:
+        raise ContractError("Live Gate 2 verification failed.") from exc
+    if (
+        live_gate_2.get("status") != "PASS"
+        or live_gate_2.get("stateful_turns", {}).get("sha256")
+        != expected_stateful_turns_sha256
+    ):
+        raise ContractError(
+            f"Live Gate 2 verification blocked training: {live_gate_2.get('reasons')}"
+        )
+
+    return sha256_file(report_path)
+
+
 def load_training_contracts(
     dataset_dir: Path,
     tokenizer_dir: Path,
     model_config: AuroraLMConfig,
+    *,
+    training_mode: str = TRAINING_MODE,
+    readiness_report_path: Path | None = None,
 ) -> tuple[AuroraTokenizer, TrainingContracts]:
+    if training_mode not in SUPPORTED_TRAINING_MODES:
+        raise ValueError(f"Unsupported training_mode {training_mode!r}.")
+    if training_mode == TRAINING_MODE and readiness_report_path is not None:
+        raise ValueError(
+            "readiness_report_path is supported only in state_conditioned_mix mode."
+        )
+
     dataset_dir = Path(dataset_dir)
     tokenizer_dir = Path(tokenizer_dir)
     dataset_manifest_path = dataset_dir / DATASET_MANIFEST_FILENAME
@@ -260,6 +437,38 @@ def load_training_contracts(
         outputs[DOCUMENTS_FILENAME],
         label="Documents file",
     )
+
+    stateful_turns_hash: str | None = None
+    readiness_report_hash: str | None = None
+    activation_ceiling_contract: float | None = None
+    if training_mode == STATE_CONDITIONED_MIX_MODE:
+        stateful_descriptor = outputs.get(STATEFUL_TURNS_FILENAME)
+        if not isinstance(stateful_descriptor, dict):
+            raise ContractError(
+                f"{dataset_manifest_path} does not describe {STATEFUL_TURNS_FILENAME}."
+            )
+        stateful_turns_hash = _validate_file_descriptor(
+            dataset_dir / STATEFUL_TURNS_FILENAME,
+            stateful_descriptor,
+            label="Stateful turns file",
+        )
+        if model_config.state_size > 0:
+            if model_config.source_state_dim != EMOTION_COUNT:
+                raise ContractError(
+                    f"Model source_state_dim={model_config.source_state_dim} "
+                    f"must equal {EMOTION_COUNT}."
+                )
+            if model_config.regulator_dim != REGULATOR_COUNT:
+                raise ContractError(
+                    f"Model regulator_dim={model_config.regulator_dim} "
+                    f"must equal {REGULATOR_COUNT}."
+                )
+        readiness_report_hash = validate_readiness_report(
+            readiness_report_path,
+            dataset_dir=dataset_dir,
+            expected_stateful_turns_sha256=stateful_turns_hash,
+        )
+        activation_ceiling_contract = ACTIVATION_CEILING
 
     tokenizer = AuroraTokenizer.load(tokenizer_dir)
     tokenizer.validate_config(model_config)
@@ -292,13 +501,16 @@ def load_training_contracts(
         raise ContractError("Model config lacks a state schema fingerprint.")
 
     contracts = TrainingContracts(
-        training_mode=TRAINING_MODE,
+        training_mode=training_mode,
         tokenizer_fingerprint=tokenizer.fingerprint,
         tokenizer_training_manifest_sha256=sha256_file(tokenizer_manifest_path),
         dataset_manifest_sha256=sha256_file(dataset_manifest_path),
         documents_sha256=documents_hash,
         state_schema_version=schema_version,
         state_schema_fingerprint=schema_fingerprint,
+        stateful_turns_sha256=stateful_turns_hash,
+        readiness_report_sha256=readiness_report_hash,
+        activation_ceiling=activation_ceiling_contract,
     )
     return tokenizer, contracts
 
@@ -442,6 +654,293 @@ def build_packed_dataset(
     )
 
 
+def _encode_stateful_turn(
+    tokenizer: AuroraTokenizer,
+    input_text: str,
+    output_text: str,
+    *,
+    context_length: int,
+) -> tuple[list[int], list[int], bool]:
+    if context_length < 2:
+        raise ValueError("context_length must be at least 2.")
+    prompt_ids = tokenizer.encode(f"{input_text}\n", add_special_tokens=False)
+    output_ids = tokenizer.encode(output_text, add_special_tokens=False)
+    if not prompt_ids or not output_ids:
+        raise ContractError("Stateful turn tokenised to an empty prompt or output.")
+
+    max_seq_tokens = context_length + 1
+    max_output_tokens = max_seq_tokens - 2
+    truncated = False
+    if len(output_ids) + 1 <= max_output_tokens:
+        target_seq = [*output_ids, EOS_TOKEN_ID]
+    else:
+        target_seq = [*output_ids[: max_output_tokens - 1], EOS_TOKEN_ID]
+        truncated = True
+
+    prompt_budget = max_seq_tokens - len(target_seq)
+    if 1 + len(prompt_ids) <= prompt_budget:
+        prompt_seq = [BOS_TOKEN_ID, *prompt_ids]
+    else:
+        prompt_seq = [BOS_TOKEN_ID, *prompt_ids[-(prompt_budget - 1) :]]
+        truncated = True
+
+    sequence = [*prompt_seq, *target_seq]
+    inputs = list(sequence[:-1])
+    labels = list(sequence[1:])
+    prompt_mask_len = len(prompt_seq) - 1
+    for idx in range(prompt_mask_len):
+        labels[idx] = IGNORE_INDEX
+
+    pad_count = context_length - len(inputs)
+    if pad_count > 0:
+        inputs.extend([PAD_TOKEN_ID] * pad_count)
+        labels.extend([IGNORE_INDEX] * pad_count)
+    return inputs, labels, truncated
+
+
+class StatefulTurnDataset(torch.utils.data.Dataset):
+    """
+    Exact turn-captured ``aurora-state-171-effective/v4`` + 11 regulator turns.
+
+    Prompt and padding targets are masked with ``IGNORE_INDEX`` (-100) so loss
+    and ``val_log_ppl`` measure only Aurora's state-conditioned continuation.
+    """
+
+    def __init__(
+        self,
+        *,
+        inputs: torch.Tensor,
+        labels: torch.Tensor,
+        aurora_states: torch.Tensor,
+        regulators: torch.Tensor,
+        state_keys: Sequence[str],
+        split: str,
+        context_length: int,
+        truncated_examples: int,
+    ):
+        if inputs.ndim != 2 or labels.shape != inputs.shape:
+            raise ValueError("inputs and labels must have matching [N, T] shape.")
+        if inputs.shape[0] < 1:
+            raise TrainingError(f"The {split} split contains no usable stateful turns.")
+        if aurora_states.shape != (inputs.shape[0], EMOTION_COUNT):
+            raise ValueError("aurora_states shape does not match [N, 171].")
+        if regulators.shape != (inputs.shape[0], REGULATOR_COUNT):
+            raise ValueError("regulators shape does not match [N, 11].")
+        if len(state_keys) != inputs.shape[0]:
+            raise ValueError("state_keys length must match example count.")
+
+        self.inputs = inputs
+        self.labels = labels
+        self.aurora_states = aurora_states
+        self.regulators = regulators
+        self.state_keys = tuple(state_keys)
+        self.split = split
+        self.context_length = context_length
+        self.truncated_examples = truncated_examples
+        self.supervised_tokens = int((self.labels != IGNORE_INDEX).sum().item())
+        if self.supervised_tokens < 1:
+            raise TrainingError(
+                f"The {split} stateful split contains zero supervised tokens."
+            )
+
+    @property
+    def stats(self) -> StatefulDataStats:
+        return StatefulDataStats(
+            split=self.split,
+            examples=int(self.inputs.shape[0]),
+            supervised_tokens=self.supervised_tokens,
+            distinct_state_vectors=len(set(self.state_keys)),
+            context_length=self.context_length,
+            truncated_examples=self.truncated_examples,
+        )
+
+    def __len__(self) -> int:
+        return int(self.inputs.shape[0])
+
+    def __getitem__(
+        self,
+        index: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        count = len(self)
+        if index < 0:
+            index += count
+        if index < 0 or index >= count:
+            raise IndexError(index)
+        return (
+            self.inputs[index],
+            self.labels[index],
+            self.aurora_states[index],
+            self.regulators[index],
+        )
+
+
+def build_stateful_dataset(
+    stateful_turns_path: Path,
+    tokenizer: AuroraTokenizer,
+    split: str,
+    *,
+    context_length: int,
+    activation_ceiling: float = ACTIVATION_CEILING,
+) -> StatefulTurnDataset:
+    if split not in {"train", "validation"}:
+        raise ValueError("split must be 'train' or 'validation'.")
+
+    input_rows: list[list[int]] = []
+    label_rows: list[list[int]] = []
+    state_rows: list[tuple[float, ...]] = []
+    regulator_rows: list[list[float]] = []
+    state_keys: list[str] = []
+    truncated_count = 0
+
+    with Path(stateful_turns_path).open("r", encoding="utf-8") as handle:
+        for line_number, line in enumerate(handle, start=1):
+            if not line.strip():
+                continue
+            location = f"{stateful_turns_path}:{line_number}"
+            try:
+                record = json.loads(line)
+            except json.JSONDecodeError as exc:
+                raise ContractError(f"Invalid JSON in {location}.") from exc
+            if not isinstance(record, dict):
+                raise ContractError(f"Non-object record in {location}.")
+            row_split = record.get("split")
+            if row_split not in {"train", "validation"}:
+                raise ContractError(f"Invalid split in {location}.")
+            if record.get("alignment_quality") != "exact_turn_capture":
+                raise ContractError(
+                    f"{location} alignment_quality must be 'exact_turn_capture'."
+                )
+
+            state_record = record.get("aurora_state")
+            if not isinstance(state_record, Mapping):
+                raise ContractError(f"{location} is missing aurora_state.")
+            try:
+                state = AuroraState171.from_record(state_record)
+                normalised_state = state.normalised_values(
+                    activation_ceiling=activation_ceiling,
+                    clip=False,
+                )
+            except (TypeError, ValueError) as exc:
+                raise ContractError(
+                    f"{location} violates state or calibration contract: {exc}"
+                ) from exc
+            if state.source != STATE_SOURCE:
+                raise ContractError(
+                    f"{location} state source must be {STATE_SOURCE!r}."
+                )
+            if record.get("timestamp") != state.captured_at:
+                raise ContractError(
+                    f"{location} turn timestamp does not match state.captured_at."
+                )
+
+            try:
+                validated_regs = _validate_regulators(
+                    record.get("regulators"),
+                    location=location,
+                )
+            except DatasetError as exc:
+                raise ContractError(str(exc)) from exc
+
+            input_text = clean_text(record.get("input_text"))
+            if not input_text:
+                raise ContractError(f"{location} has no usable input_text.")
+            raw_output = record.get("output_text")
+            if raw_output is not None and not isinstance(raw_output, str):
+                raise ContractError(f"{location} output_text must be str or null.")
+            output_text = clean_text(raw_output) if raw_output is not None else ""
+            expressed = record.get("expressed")
+            if not isinstance(expressed, bool) or expressed != bool(output_text):
+                raise ContractError(f"{location} expressed/output_text mismatch.")
+
+            if row_split != split or not expressed:
+                continue
+
+            encoded_in, encoded_lbl, was_truncated = _encode_stateful_turn(
+                tokenizer,
+                input_text,
+                output_text,
+                context_length=context_length,
+            )
+            if was_truncated:
+                truncated_count += 1
+            input_rows.append(encoded_in)
+            label_rows.append(encoded_lbl)
+            state_rows.append(normalised_state)
+            regulator_rows.append([validated_regs[name] for name in REGULATOR_NAMES])
+            state_keys.append(
+                hashlib.sha256(
+                    json.dumps(state.values, separators=(",", ":")).encode("utf-8")
+                ).hexdigest()
+            )
+
+    if not input_rows:
+        raise TrainingError(
+            f"The dataset contains no usable expressed {split} stateful turns."
+        )
+    if split == "validation" and len(set(state_keys)) < 2:
+        raise ContractError(
+            "Validation stateful split requires at least two distinct state "
+            "vectors for shuffled_state ablation."
+        )
+
+    return StatefulTurnDataset(
+        inputs=torch.tensor(input_rows, dtype=torch.long),
+        labels=torch.tensor(label_rows, dtype=torch.long),
+        aurora_states=torch.tensor(state_rows, dtype=torch.float32),
+        regulators=torch.tensor(regulator_rows, dtype=torch.float32),
+        state_keys=state_keys,
+        split=split,
+        context_length=context_length,
+        truncated_examples=truncated_count,
+    )
+
+
+def is_stateful_microstep(micro_step: int, state_mix_ratio: float) -> bool:
+    if micro_step < 0:
+        raise ValueError("micro_step must be non-negative.")
+    if state_mix_ratio <= 0.0:
+        return False
+    numerator = max(
+        1,
+        min(_MIX_RATIO_SCALE, int(round(state_mix_ratio * _MIX_RATIO_SCALE))),
+    )
+    return ((micro_step + 1) * numerator) // _MIX_RATIO_SCALE > (
+        micro_step * numerator
+    ) // _MIX_RATIO_SCALE
+
+
+def build_shuffled_state_indices(
+    state_keys: Sequence[str],
+    *,
+    seed: int,
+) -> list[int]:
+    count = len(state_keys)
+    if count < 2:
+        raise ContractError("At least two validation stateful turns are required.")
+    groups: dict[str, list[int]] = {}
+    for idx, key in enumerate(state_keys):
+        groups.setdefault(key, []).append(idx)
+    if len(groups) < 2:
+        raise ContractError(
+            "At least two distinct state vectors are required to shuffle states."
+        )
+
+    rng = random.Random(seed)
+    group_keys = list(groups)
+    rng.shuffle(group_keys)
+    ordered_indices: list[int] = []
+    for key in group_keys:
+        members = list(groups[key])
+        rng.shuffle(members)
+        ordered_indices.extend(members)
+
+    shift = count // 2
+    permuted = [0] * count
+    for position, original_index in enumerate(ordered_indices):
+        permuted[original_index] = ordered_indices[(position + shift) % count]
+    return permuted
+
+
 class DeterministicBatchSampler:
     """Epoch-style shuffled batches with checkpointable exact sampler state."""
 
@@ -525,14 +1024,46 @@ def _stack_batch(
     return inputs, labels
 
 
+def _stack_stateful_batch(
+    dataset: StatefulTurnDataset,
+    indices: Sequence[int] | torch.Tensor,
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    index_tensor = torch.as_tensor(list(indices), dtype=torch.long)
+    non_blocking = device.type == "cuda"
+    return (
+        dataset.inputs[index_tensor].to(device=device, non_blocking=non_blocking),
+        dataset.labels[index_tensor].to(device=device, non_blocking=non_blocking),
+        dataset.aurora_states[index_tensor].to(
+            device=device, non_blocking=non_blocking
+        ),
+        dataset.regulators[index_tensor].to(device=device, non_blocking=non_blocking),
+    )
+
+
+def _forward_model(
+    model: AuroraLM,
+    inputs: torch.Tensor,
+    *,
+    aurora_state: torch.Tensor | None = None,
+    regulators: torch.Tensor | None = None,
+) -> torch.Tensor:
+    if model.state_encoder is None or aurora_state is None:
+        return model(inputs, aurora_state=None, regulators=None)
+    return model(inputs, aurora_state=aurora_state, regulators=regulators)
+
+
 def causal_lm_loss(logits: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
     if logits.ndim != 3 or labels.ndim != 2:
         raise ValueError("Expected logits [B,T,V] and labels [B,T].")
     if logits.shape[:2] != labels.shape:
         raise ValueError("Logit and label batch/sequence dimensions differ.")
+    if int((labels != IGNORE_INDEX).sum().item()) == 0:
+        raise TrainingError("Batch contains zero non-ignored target tokens.")
     return F.cross_entropy(
         logits.reshape(-1, logits.shape[-1]),
         labels.reshape(-1),
+        ignore_index=IGNORE_INDEX,
     )
 
 
@@ -596,7 +1127,7 @@ def evaluate(
         with _autocast_context(device, amp):
             logits = model(inputs, aurora_state=None)
             loss = causal_lm_loss(logits, labels)
-        token_count = labels.numel()
+        token_count = int((labels != IGNORE_INDEX).sum().item())
         total_loss += float(loss.item()) * token_count
         total_tokens += token_count
     if was_training:
@@ -604,6 +1135,89 @@ def evaluate(
     if total_tokens == 0:
         raise TrainingError("Validation did not evaluate any tokens.")
     return total_loss / total_tokens
+
+
+@torch.no_grad()
+def evaluate_state_ablations(
+    model: AuroraLM,
+    dataset: StatefulTurnDataset,
+    *,
+    batch_size: int,
+    max_batches: int,
+    device: torch.device,
+    amp: str,
+    permutation_seed: int,
+) -> dict[str, float]:
+    if batch_size < 1 or max_batches < 1:
+        raise ValueError("batch_size and max_batches must be at least 1.")
+    evaluated_count = min(len(dataset), batch_size * max_batches)
+    shuffled_map = build_shuffled_state_indices(
+        dataset.state_keys[:evaluated_count],
+        seed=permutation_seed,
+    )
+
+    was_training = model.training
+    model.eval()
+    totals = {"no_state": 0.0, "correct_state": 0.0, "shuffled_state": 0.0}
+    total_tokens = 0
+    non_blocking = device.type == "cuda"
+
+    for start in range(0, evaluated_count, batch_size):
+        end = min(start + batch_size, evaluated_count)
+        batch_indices = list(range(start, end))
+        shuffled_indices = [shuffled_map[idx] for idx in batch_indices]
+
+        inputs, labels, states, regs = _stack_stateful_batch(
+            dataset,
+            batch_indices,
+            device,
+        )
+        shuffled_idx_tensor = torch.tensor(shuffled_indices, dtype=torch.long)
+        shuffled_states = dataset.aurora_states[shuffled_idx_tensor].to(
+            device=device,
+            non_blocking=non_blocking,
+        )
+        shuffled_regs = dataset.regulators[shuffled_idx_tensor].to(
+            device=device,
+            non_blocking=non_blocking,
+        )
+
+        token_count = int((labels != IGNORE_INDEX).sum().item())
+        with _autocast_context(device, amp):
+            no_state_logits = _forward_model(
+                model,
+                inputs,
+                aurora_state=None,
+                regulators=None,
+            )
+            correct_logits = _forward_model(
+                model,
+                inputs,
+                aurora_state=states,
+                regulators=regs,
+            )
+            shuffled_logits = _forward_model(
+                model,
+                inputs,
+                aurora_state=shuffled_states,
+                regulators=shuffled_regs,
+            )
+            totals["no_state"] += (
+                float(causal_lm_loss(no_state_logits, labels).item()) * token_count
+            )
+            totals["correct_state"] += (
+                float(causal_lm_loss(correct_logits, labels).item()) * token_count
+            )
+            totals["shuffled_state"] += (
+                float(causal_lm_loss(shuffled_logits, labels).item()) * token_count
+            )
+        total_tokens += token_count
+
+    if was_training:
+        model.train()
+    if total_tokens == 0:
+        raise TrainingError("State ablation evaluation did not score any tokens.")
+    return {name: total / total_tokens for name, total in totals.items()}
 
 
 def _capture_rng_state() -> dict[str, Any]:
@@ -644,8 +1258,10 @@ def _contract_payload(
     train_stats: PackedDataStats,
     validation_stats: PackedDataStats,
     initialization: Mapping[str, Any],
+    stateful_train_stats: StatefulDataStats | None = None,
+    stateful_validation_stats: StatefulDataStats | None = None,
 ) -> dict[str, Any]:
-    return {
+    payload: dict[str, Any] = {
         "trainer_format_version": TRAINER_FORMAT_VERSION,
         "runtime_contract": _runtime_contract(),
         "model_config": asdict(model_config),
@@ -657,6 +1273,12 @@ def _contract_payload(
             "validation": asdict(validation_stats),
         },
     }
+    if stateful_train_stats is not None and stateful_validation_stats is not None:
+        payload["stateful_data"] = {
+            "train": asdict(stateful_train_stats),
+            "validation": asdict(stateful_validation_stats),
+        }
+    return payload
 
 
 def _require_exact_contract(
@@ -679,11 +1301,12 @@ def save_checkpoint(
     optimizer: torch.optim.Optimizer,
     scaler: Any,
     sampler: DeterministicBatchSampler,
+    stateful_sampler: DeterministicBatchSampler | None = None,
     contract: Mapping[str, Any],
     last_metrics: Mapping[str, Any],
 ) -> Path:
     checkpoint_path = run_dir / f"step_{completed_steps:08d}.pt"
-    payload = {
+    payload: dict[str, Any] = {
         "checkpoint_format_version": CHECKPOINT_FORMAT_VERSION,
         "completed_steps": completed_steps,
         "contract": dict(contract),
@@ -694,12 +1317,16 @@ def save_checkpoint(
         "rng_state": _capture_rng_state(),
         "last_metrics": dict(last_metrics),
     }
+    if stateful_sampler is not None:
+        payload["stateful_sampler_state"] = stateful_sampler.state_dict()
     _atomic_torch_save(checkpoint_path, payload)
-    latest = {
+    latest: dict[str, Any] = {
         "checkpoint": checkpoint_path.name,
         "completed_steps": completed_steps,
         "sha256": sha256_file(checkpoint_path),
     }
+    if "val_log_ppl" in last_metrics:
+        latest["val_log_ppl"] = dict(last_metrics["val_log_ppl"])
     _atomic_write_bytes(
         run_dir / LATEST_CHECKPOINT_FILENAME,
         _json_bytes(latest),
@@ -754,6 +1381,28 @@ def resolve_initial_checkpoint(source: Path) -> tuple[Path, str]:
     return source, sha256_file(source)
 
 
+def _contracts_compatible_for_init(
+    source_contracts: Mapping[str, Any],
+    target_contracts: TrainingContracts,
+) -> bool:
+    target_dict = asdict(target_contracts)
+    if dict(source_contracts) == target_dict:
+        return True
+    if (
+        target_contracts.training_mode == STATE_CONDITIONED_MIX_MODE
+        and source_contracts.get("training_mode") == TRAINING_MODE
+    ):
+        shared_keys = (
+            "tokenizer_fingerprint",
+            "tokenizer_training_manifest_sha256",
+            "documents_sha256",
+            "state_schema_version",
+            "state_schema_fingerprint",
+        )
+        return all(source_contracts.get(key) == target_dict[key] for key in shared_keys)
+    return False
+
+
 def inspect_initial_checkpoint(
     source: Path,
     *,
@@ -781,7 +1430,13 @@ def inspect_initial_checkpoint(
         raise ContractError("Initial checkpoint contract is missing.")
     if source_contract.get("model_config") != asdict(model_config):
         raise ContractError("Initial checkpoint model configuration has drifted.")
-    if source_contract.get("contracts") != asdict(contracts):
+    source_training_contracts = source_contract.get("contracts")
+    if not isinstance(
+        source_training_contracts, Mapping
+    ) or not _contracts_compatible_for_init(
+        source_training_contracts,
+        contracts,
+    ):
         raise ContractError(
             "Initial checkpoint data/tokenizer/schema contracts have drifted."
         )
@@ -812,6 +1467,7 @@ def load_checkpoint(
     optimizer: torch.optim.Optimizer,
     scaler: Any,
     sampler: DeterministicBatchSampler,
+    stateful_sampler: DeterministicBatchSampler | None = None,
     expected_contract: Mapping[str, Any],
     device: torch.device,
 ) -> tuple[int, dict[str, Any]]:
@@ -840,6 +1496,11 @@ def load_checkpoint(
         optimizer.load_state_dict(checkpoint["optimizer_state"])
         scaler.load_state_dict(checkpoint["scaler_state"])
         sampler.load_state_dict(checkpoint["sampler_state"])
+        if stateful_sampler is not None:
+            stateful_state = checkpoint.get("stateful_sampler_state")
+            if not isinstance(stateful_state, Mapping):
+                raise ContractError("Checkpoint stateful_sampler_state is missing.")
+            stateful_sampler.load_state_dict(stateful_state)
         _restore_rng_state(checkpoint["rng_state"])
     except (KeyError, RuntimeError, ValueError, TypeError) as exc:
         raise ContractError("Checkpoint training state is incomplete.") from exc
@@ -942,6 +1603,7 @@ def run_training(
     resume: str | None = None,
     init_from: Path | None = None,
     stop_after_step: int | None = None,
+    readiness_report_path: Path | None = None,
 ) -> dict[str, Any]:
     validate_settings(settings)
     if eval_every < 1 or eval_batches < 1 or checkpoint_every < 1 or progress_every < 1:
@@ -959,12 +1621,15 @@ def run_training(
         settings = TrainingSettings(**{**asdict(settings), "amp": resolved_amp})
     set_reproducible_seed(settings.seed, settings.deterministic)
 
+    dataset_dir = Path(dataset_dir)
     tokenizer, contracts = load_training_contracts(
-        Path(dataset_dir),
+        dataset_dir,
         Path(tokenizer_dir),
         model_config,
+        training_mode=settings.training_mode,
+        readiness_report_path=readiness_report_path,
     )
-    documents_path = Path(dataset_dir) / DOCUMENTS_FILENAME
+    documents_path = dataset_dir / DOCUMENTS_FILENAME
     print("Packing deterministic train split...")
     train_data = build_packed_dataset(
         documents_path,
@@ -985,6 +1650,27 @@ def run_training(
         raise TrainingError(
             f"batch_size={settings.batch_size} exceeds "
             f"{len(train_data)} packed train blocks."
+        )
+
+    stateful_train_data: StatefulTurnDataset | None = None
+    stateful_validation_data: StatefulTurnDataset | None = None
+    if settings.training_mode == STATE_CONDITIONED_MIX_MODE:
+        stateful_path = dataset_dir / STATEFUL_TURNS_FILENAME
+        print("Building calibrated stateful train split...")
+        stateful_train_data = build_stateful_dataset(
+            stateful_path,
+            tokenizer,
+            "train",
+            context_length=model_config.context_length,
+            activation_ceiling=ACTIVATION_CEILING,
+        )
+        print("Building calibrated stateful validation split...")
+        stateful_validation_data = build_stateful_dataset(
+            stateful_path,
+            tokenizer,
+            "validation",
+            context_length=model_config.context_length,
+            activation_ceiling=ACTIVATION_CEILING,
         )
 
     run_dir = Path(run_dir)
@@ -1017,6 +1703,14 @@ def run_training(
         train_stats=train_data.stats,
         validation_stats=validation_data.stats,
         initialization=initialization,
+        stateful_train_stats=(
+            stateful_train_data.stats if stateful_train_data is not None else None
+        ),
+        stateful_validation_stats=(
+            stateful_validation_data.stats
+            if stateful_validation_data is not None
+            else None
+        ),
     )
     _prepare_run_directory(run_dir, contract=contract, resume=resume)
 
@@ -1044,6 +1738,13 @@ def run_training(
         settings.batch_size,
         settings.seed + 1,
     )
+    stateful_sampler: DeterministicBatchSampler | None = None
+    if stateful_train_data is not None:
+        stateful_sampler = DeterministicBatchSampler(
+            len(stateful_train_data),
+            min(settings.batch_size, len(stateful_train_data)),
+            settings.seed + 2,
+        )
 
     completed_steps = 0
     last_metrics: dict[str, Any] = {}
@@ -1055,6 +1756,7 @@ def run_training(
             optimizer=optimizer,
             scaler=scaler,
             sampler=sampler,
+            stateful_sampler=stateful_sampler,
             expected_contract=contract,
             device=device,
         )
@@ -1073,6 +1775,25 @@ def run_training(
     print(
         f"Packed blocks: train={len(train_data):,}, validation={len(validation_data):,}"
     )
+    if stateful_train_data is not None and stateful_validation_data is not None:
+        print(
+            f"Stateful turns: train={len(stateful_train_data):,}, "
+            f"validation={len(stateful_validation_data):,} "
+            f"(mix={settings.state_mix_ratio:.2f})"
+        )
+
+    ablation_seed = settings.seed + 10_000
+    initial_val_log_ppl: dict[str, float] | None = None
+    if stateful_validation_data is not None and completed_steps == 0:
+        initial_val_log_ppl = evaluate_state_ablations(
+            model,
+            stateful_validation_data,
+            batch_size=min(settings.batch_size, len(stateful_validation_data)),
+            max_batches=eval_batches,
+            device=device,
+            amp=settings.amp,
+            permutation_seed=ablation_seed,
+        )
 
     metrics_path = run_dir / METRICS_FILENAME
     model.train()
@@ -1092,14 +1813,43 @@ def run_training(
 
         optimizer.zero_grad(set_to_none=True)
         step_loss = 0.0
+        tokens_processed = 0
+        stateful_microbatches = 0
         step_started = time.perf_counter()
-        for _ in range(settings.gradient_accumulation):
-            indices = sampler.next_indices()
-            inputs, labels = _stack_batch(train_data, indices, device)
-            with _autocast_context(device, settings.amp):
-                logits = model(inputs, aurora_state=None)
-                loss = causal_lm_loss(logits, labels)
-                scaled_loss = loss / settings.gradient_accumulation
+        for micro_index in range(settings.gradient_accumulation):
+            micro_step = step_index * settings.gradient_accumulation + micro_index
+            use_stateful = (
+                stateful_train_data is not None
+                and stateful_sampler is not None
+                and is_stateful_microstep(micro_step, settings.state_mix_ratio)
+            )
+            if use_stateful:
+                assert stateful_train_data is not None
+                assert stateful_sampler is not None
+                stateful_indices = stateful_sampler.next_indices()
+                inputs, labels, batch_states, batch_regs = _stack_stateful_batch(
+                    stateful_train_data,
+                    stateful_indices,
+                    device,
+                )
+                stateful_microbatches += 1
+                with _autocast_context(device, settings.amp):
+                    logits = _forward_model(
+                        model,
+                        inputs,
+                        aurora_state=batch_states,
+                        regulators=batch_regs,
+                    )
+                    loss = causal_lm_loss(logits, labels)
+                    scaled_loss = loss / settings.gradient_accumulation
+            else:
+                indices = sampler.next_indices()
+                inputs, labels = _stack_batch(train_data, indices, device)
+                with _autocast_context(device, settings.amp):
+                    logits = model(inputs, aurora_state=None)
+                    loss = causal_lm_loss(logits, labels)
+                    scaled_loss = loss / settings.gradient_accumulation
+            tokens_processed += int(inputs.numel())
             scaler.scale(scaled_loss).backward()
             step_loss += float(loss.detach().item())
 
@@ -1113,11 +1863,6 @@ def run_training(
         completed_steps += 1
 
         elapsed = max(time.perf_counter() - step_started, 1e-9)
-        tokens_processed = (
-            settings.batch_size
-            * model_config.context_length
-            * settings.gradient_accumulation
-        )
         last_metrics = {
             "step": completed_steps,
             "train_loss": step_loss / settings.gradient_accumulation,
@@ -1126,6 +1871,9 @@ def run_training(
             "tokens_per_second": tokens_processed / elapsed,
             "sampler_epoch": sampler.epoch,
         }
+        if stateful_sampler is not None:
+            last_metrics["stateful_sampler_epoch"] = stateful_sampler.epoch
+            last_metrics["stateful_microbatches"] = stateful_microbatches
 
         should_report_progress = (
             completed_steps == progress_origin + 1
@@ -1170,12 +1918,29 @@ def run_training(
             last_metrics["validation_perplexity"] = (
                 math.exp(validation_loss) if validation_loss < 50.0 else float("inf")
             )
+            ablation_suffix = ""
+            if stateful_validation_data is not None:
+                val_log_ppl = evaluate_state_ablations(
+                    model,
+                    stateful_validation_data,
+                    batch_size=min(settings.batch_size, len(stateful_validation_data)),
+                    max_batches=eval_batches,
+                    device=device,
+                    amp=settings.amp,
+                    permutation_seed=ablation_seed,
+                )
+                last_metrics["val_log_ppl"] = val_log_ppl
+                ablation_suffix = (
+                    f" val_log_ppl(no={val_log_ppl['no_state']:.4f},"
+                    f"correct={val_log_ppl['correct_state']:.4f},"
+                    f"shuffled={val_log_ppl['shuffled_state']:.4f})"
+                )
             _append_metric(metrics_path, last_metrics)
             print(
                 f"step {completed_steps:>6}/{settings.max_steps} "
                 f"train={last_metrics['train_loss']:.4f} "
                 f"validation={validation_loss:.4f} "
-                f"lr={learning_rate:.3e}"
+                f"lr={learning_rate:.3e}{ablation_suffix}"
             )
 
         should_checkpoint = (
@@ -1191,6 +1956,7 @@ def run_training(
                 optimizer=optimizer,
                 scaler=scaler,
                 sampler=sampler,
+                stateful_sampler=stateful_sampler,
                 contract=contract,
                 last_metrics=last_metrics,
             )
@@ -1199,7 +1965,7 @@ def run_training(
         if completed_steps == stop_after_step:
             break
 
-    return {
+    result: dict[str, Any] = {
         "completed_steps": completed_steps,
         "last_metrics": last_metrics,
         "contracts": asdict(contracts),
@@ -1207,6 +1973,12 @@ def run_training(
         "validation_stats": asdict(validation_data.stats),
         "initialization": initialization,
     }
+    if stateful_train_data is not None and stateful_validation_data is not None:
+        result["stateful_train_stats"] = asdict(stateful_train_data.stats)
+        result["stateful_validation_stats"] = asdict(stateful_validation_data.stats)
+    if initial_val_log_ppl is not None:
+        result["initial_val_log_ppl"] = initial_val_log_ppl
+    return result
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -1218,6 +1990,34 @@ def _build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_TOKENIZER_DIR,
     )
     parser.add_argument("--run-dir", type=Path, required=True)
+    parser.add_argument(
+        "--model-config",
+        choices=tuple(MODEL_CONFIG_PRESETS),
+        default="pilot",
+        help="Named model preset to train (pilot or control_pilot).",
+    )
+    parser.add_argument(
+        "--training-mode",
+        choices=SUPPORTED_TRAINING_MODES,
+        default=TRAINING_MODE,
+        help="Training contract mode.",
+    )
+    parser.add_argument(
+        "--state-mix-ratio",
+        type=float,
+        help=(
+            "Fraction of micro-batches drawn from stateful_turns.jsonl in "
+            "state_conditioned_mix mode (default 0.20)."
+        ),
+    )
+    parser.add_argument(
+        "--readiness-report",
+        type=Path,
+        help=(
+            "Passing two-gate readiness report JSON required by "
+            "state_conditioned_mix mode."
+        ),
+    )
     parser.add_argument(
         "--device",
         choices=("auto", "cpu", "cuda"),
@@ -1293,6 +2093,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             raise ValueError("cpu_threads must be at least 1.")
         torch.set_num_threads(args.cpu_threads)
 
+    model_config = MODEL_CONFIG_PRESETS[args.model_config]
+    if args.state_mix_ratio is None:
+        state_mix_ratio = (
+            DEFAULT_STATE_MIX_RATIO
+            if args.training_mode == STATE_CONDITIONED_MIX_MODE
+            else 0.0
+        )
+    else:
+        state_mix_ratio = args.state_mix_ratio
+
     device = resolve_device(args.device)
     settings = TrainingSettings(
         max_steps=args.max_steps,
@@ -1308,9 +2118,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         deterministic=not args.allow_nondeterministic,
         max_train_documents=args.max_train_documents,
         max_validation_documents=args.max_validation_documents,
+        training_mode=args.training_mode,
+        state_mix_ratio=state_mix_ratio,
     )
     result = run_training(
-        model_config=PILOT,
+        model_config=model_config,
         dataset_dir=args.dataset_dir,
         tokenizer_dir=args.tokenizer_dir,
         run_dir=args.run_dir,
@@ -1323,10 +2135,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         resume=args.resume,
         init_from=args.init_from,
         stop_after_step=args.stop_after_step,
+        readiness_report_path=args.readiness_report,
     )
     print(
         f"Training stopped cleanly at step {result['completed_steps']}. "
-        f"Mode={TRAINING_MODE}."
+        f"Mode={settings.training_mode}."
     )
     return 0
 
