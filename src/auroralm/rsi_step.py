@@ -33,6 +33,11 @@ from typing import Any
 import torch
 
 from auroralm.config import MOE_PILOT, AuroraLMConfig
+from auroralm.promotion import (
+    DEFAULT_MIN_ENTROPY_RATIO,
+    DEFAULT_PROMOTION_EPSILON,
+    promote_if_qualified,
+)
 from auroralm.readiness_gate import run_readiness_audit
 from auroralm.state_schema import SCHEMA_FINGERPRINT, SCHEMA_VERSION
 from auroralm.train import (
@@ -382,6 +387,10 @@ def run_rsi_step(
     calibration_manifest_path: Path | None = None,
     dense_ablation_receipt_path: Path | None = None,
     init_from: Path | None = None,
+    champion_manifest_path: Path | None = None,
+    promotion_epsilon: float = DEFAULT_PROMOTION_EPSILON,
+    min_entropy_ratio: float = DEFAULT_MIN_ENTROPY_RATIO,
+    ci_passed: bool = True,
 ) -> dict[str, Any]:
     validate_step_id(step_id)
     if model_config.num_experts < 1:
@@ -618,6 +627,20 @@ def run_rsi_step(
 
     receipt_path = step_dir / RSI_RECEIPT_FILENAME
     _atomic_write_bytes(receipt_path, _json_bytes(receipt))
+
+    if champion_manifest_path is not None:
+        decision = promote_if_qualified(
+            receipt_path,
+            champion_manifest_path,
+            candidate_checkpoint_path=candidate_path,
+            tokenizer_dir=tokenizer_dir,
+            epsilon=promotion_epsilon,
+            min_entropy_ratio=min_entropy_ratio,
+            ci_passed=ci_passed,
+            device=resolved_device,
+        )
+        receipt["promotion"] = decision.to_dict()
+        _atomic_write_bytes(receipt_path, _json_bytes(receipt))
     return receipt
 
 
@@ -649,6 +672,22 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--calibration-manifest", type=Path)
     parser.add_argument("--dense-ablation-receipt", type=Path)
     parser.add_argument("--init-from", type=Path)
+    parser.add_argument("--champion-manifest", type=Path)
+    parser.add_argument(
+        "--promotion-epsilon",
+        type=float,
+        default=DEFAULT_PROMOTION_EPSILON,
+    )
+    parser.add_argument(
+        "--min-entropy-ratio",
+        type=float,
+        default=DEFAULT_MIN_ENTROPY_RATIO,
+    )
+    parser.add_argument(
+        "--ci-status",
+        choices=("pass", "fail"),
+        default="pass",
+    )
     parser.add_argument(
         "--device",
         choices=("auto", "cpu", "cuda"),
@@ -749,6 +788,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         calibration_manifest_path=args.calibration_manifest,
         dense_ablation_receipt_path=args.dense_ablation_receipt,
         init_from=args.init_from,
+        champion_manifest_path=args.champion_manifest,
+        promotion_epsilon=args.promotion_epsilon,
+        min_entropy_ratio=args.min_entropy_ratio,
+        ci_passed=(args.ci_status == "pass"),
     )
     receipt_path = Path(args.runs_root) / f"rsi_{args.step_id}" / RSI_RECEIPT_FILENAME
     target_ppl = (
