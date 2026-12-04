@@ -1,4 +1,5 @@
 import unittest
+from dataclasses import replace
 
 import torch
 
@@ -131,6 +132,35 @@ class TestMoEIntegration(unittest.TestCase):
         actual = sum(parameter.numel() for parameter in model.parameters())
 
         self.assertEqual(actual, config.estimated_params())
+
+    def test_transformer_block_plumbs_and_validates_state_prior_scale(self):
+        torch.manual_seed(35)
+        zero_config = tiny_config(num_experts=4)
+        scaled_config = replace(zero_config, state_prior_scale=0.35)
+        zero_model = AuroraLM(zero_config).eval()
+        scaled_model = AuroraLM(scaled_config).eval()
+
+        for block in zero_model.blocks:
+            self.assertEqual(block.ffn.router.state_prior_scale, 0.0)
+        for block in scaled_model.blocks:
+            self.assertEqual(block.ffn.router.state_prior_scale, 0.35)
+
+        tokens = torch.randint(0, scaled_config.vocab_size, (2, 6))
+        state = torch.ones(2, scaled_config.source_state_dim) * 0.5
+        with torch.no_grad():
+            _, zero_routing = zero_model(tokens, state, return_routing=True)
+            _, scaled_routing = scaled_model(tokens, state, return_routing=True)
+
+        for output in zero_routing:
+            self.assertEqual(float(output.router.state_bias.abs().max()), 0.0)
+        for output in scaled_routing:
+            max_bias = float(output.router.state_bias.abs().max())
+            self.assertGreater(max_bias, 0.0)
+            self.assertLessEqual(max_bias, 0.35 + 1e-6)
+
+        for bad_scale in (-0.1, float("nan"), float("inf"), True):
+            with self.assertRaises(ValueError):
+                TransformerBlock(replace(zero_config, state_prior_scale=bad_scale))
 
 
 if __name__ == "__main__":

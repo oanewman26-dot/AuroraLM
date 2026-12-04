@@ -208,6 +208,7 @@ def load_inference_session(
     *,
     device: torch.device,
     strict_runtime: bool = True,
+    allowed_training_modes: Sequence[str] = (SUPPORTED_TRAINING_MODE,),
 ) -> InferenceSession:
     checkpoint_path, verified_hash = resolve_checkpoint(Path(checkpoint))
     checkpoint_hash = verified_hash or sha256_file(checkpoint_path)
@@ -238,9 +239,18 @@ def load_inference_session(
     training_contracts = contract.get("contracts")
     if not isinstance(training_contracts, dict):
         raise InferenceContractError("Checkpoint training contracts are missing.")
-    if training_contracts.get("training_mode") != SUPPORTED_TRAINING_MODE:
+    training_mode = training_contracts.get("training_mode")
+    if (
+        not isinstance(training_mode, str)
+        or training_mode not in allowed_training_modes
+    ):
+        if tuple(allowed_training_modes) == (SUPPORTED_TRAINING_MODE,):
+            raise InferenceContractError(
+                "This inference path supports only dense_neutral_state checkpoints."
+            )
         raise InferenceContractError(
-            "This inference path supports only dense_neutral_state checkpoints."
+            f"Unsupported checkpoint training_mode {training_mode!r}; "
+            f"expected one of {tuple(allowed_training_modes)}."
         )
 
     config = _config_from_checkpoint(contract.get("model_config"))
