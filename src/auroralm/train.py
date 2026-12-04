@@ -40,9 +40,9 @@ import sys
 import time
 from array import array
 from collections.abc import Iterator, Mapping, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal, overload
 
 import torch
 import torch.nn.functional as F
@@ -50,12 +50,14 @@ import torch.nn.functional as F
 from auroralm.config import (
     ACTIVATION_CEILING,
     CONTROL_PILOT,
+    MOE_PILOT,
     PILOT,
     REGULATOR_COUNT,
     REGULATOR_NAMES,
     AuroraLMConfig,
 )
 from auroralm.dataset import DatasetError, _validate_regulators, clean_text
+from auroralm.experts import SparseMoEOutput
 from auroralm.NN import AuroraLM
 from auroralm.readiness_gate import (
     AUDIT_FORMAT_VERSION,
@@ -82,6 +84,7 @@ _MIX_RATIO_SCALE = 1_000_000
 MODEL_CONFIG_PRESETS: dict[str, AuroraLMConfig] = {
     "pilot": PILOT,
     "control_pilot": CONTROL_PILOT,
+    "moe_pilot": MOE_PILOT,
 }
 
 DEFAULT_DATASET_DIR = Path("data/aurora_smollm_v1")
@@ -134,6 +137,7 @@ class TrainingContracts:
     stateful_turns_sha256: str | None = None
     readiness_report_sha256: str | None = None
     activation_ceiling: float | None = None
+    dense_ablation_receipt_sha256: str | None = None
 
 
 @dataclass(frozen=True)
@@ -204,6 +208,47 @@ def _atomic_torch_save(path: Path, payload: Mapping[str, Any]) -> None:
     finally:
         if temporary.exists():
             temporary.unlink()
+
+
+def _require_non_negative_finite(value: Any, *, name: str) -> float:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(float(value))
+        or float(value) < 0.0
+    ):
+        raise ValueError(f"{name} must be a non-negative finite float.")
+    return float(value)
+
+
+def validate_model_config(model_config: AuroraLMConfig) -> None:
+    _require_non_negative_finite(
+        model_config.aux_loss_weight,
+        name="aux_loss_weight",
+    )
+    _require_non_negative_finite(
+        model_config.router_z_loss_weight,
+        name="router_z_loss_weight",
+    )
+    _require_non_negative_finite(
+        model_config.state_prior_scale,
+        name="state_prior_scale",
+    )
+    if isinstance(model_config.num_experts, bool) or model_config.num_experts < 0:
+        raise ValueError("num_experts must be a non-negative integer.")
+    if model_config.num_experts > 0:
+        if (
+            isinstance(model_config.top_k_experts, bool)
+            or not 1 <= model_config.top_k_experts <= model_config.num_experts
+        ):
+            raise ValueError("top_k_experts must be between 1 and num_experts.")
+        if (
+            isinstance(model_config.expert_capacity_factor, bool)
+            or not isinstance(model_config.expert_capacity_factor, (int, float))
+            or not math.isfinite(float(model_config.expert_capacity_factor))
+            or float(model_config.expert_capacity_factor) <= 0.0
+        ):
+            raise ValueError("expert_capacity_factor must be a positive finite float.")
 
 
 def validate_settings(settings: TrainingSettings) -> None:
@@ -403,6 +448,136 @@ def validate_readiness_report(
     return sha256_file(report_path)
 
 
+def _require_positive_finite_metric(value: Any, *, name: str) -> float:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(float(value))
+        or float(value) <= 0.0
+    ):
+        raise ContractError(f"{name} must be a positive finite float.")
+    return float(value)
+
+
+def validate_dense_ablation_receipt(
+    receipt_source: Path | None,
+    *,
+    expected_tokenizer_fingerprint: str,
+    expected_documents_sha256: str,
+    expected_stateful_turns_sha256: str,
+    expected_schema_version: str,
+    expected_schema_fingerprint: str,
+) -> str:
+    if receipt_source is None:
+        raise ContractError(
+            "state_prior_scale > 0.0 requires a verified dense ablation receipt "
+            "(--dense-ablation-receipt)."
+        )
+    source_path = Path(receipt_source)
+    if (
+        source_path.is_file()
+        and source_path.name == LATEST_CHECKPOINT_FILENAME
+        and (source_path.parent / RUN_CONFIG_FILENAME).is_file()
+    ):
+        source_path = source_path.parent
+
+    if source_path.is_dir():
+        run_config_path = source_path / RUN_CONFIG_FILENAME
+        latest_path = source_path / LATEST_CHECKPOINT_FILENAME
+        run_config = _read_json(run_config_path)
+        latest = _read_json(latest_path)
+        checkpoint_name = latest.get("checkpoint")
+        expected_ckpt_hash = latest.get("sha256")
+        if (
+            not isinstance(checkpoint_name, str)
+            or Path(checkpoint_name).name != checkpoint_name
+            or not isinstance(expected_ckpt_hash, str)
+        ):
+            raise ContractError(
+                f"{latest_path} contains an invalid checkpoint pointer."
+            )
+        checkpoint_path = source_path / checkpoint_name
+        if not checkpoint_path.is_file():
+            raise ContractError(
+                f"Dense ablation checkpoint is missing: {checkpoint_path}"
+            )
+        if sha256_file(checkpoint_path) != expected_ckpt_hash:
+            raise ContractError(
+                "Dense ablation checkpoint hash does not match latest.json."
+            )
+        source_model_config = run_config.get("model_config")
+        source_contracts = run_config.get("contracts")
+        val_log_ppl = latest.get("val_log_ppl")
+        receipt_digest = hashlib.sha256(
+            run_config_path.read_bytes() + b"\0" + latest_path.read_bytes()
+        ).hexdigest()
+    elif source_path.is_file():
+        receipt = _read_json(source_path)
+        source_model_config = receipt.get("model_config")
+        source_contracts = receipt.get("contracts")
+        val_log_ppl = receipt.get("val_log_ppl")
+        receipt_digest = sha256_file(source_path)
+    else:
+        raise ContractError(f"Dense ablation receipt is missing: {source_path}")
+
+    if not isinstance(source_model_config, Mapping):
+        raise ContractError("Dense ablation receipt is missing model_config.")
+    num_experts = source_model_config.get("num_experts")
+    state_size = source_model_config.get("state_size")
+    if (
+        isinstance(num_experts, bool)
+        or not isinstance(num_experts, int)
+        or num_experts != 0
+        or isinstance(state_size, bool)
+        or not isinstance(state_size, int)
+        or state_size < 1
+    ):
+        raise ContractError(
+            "Dense ablation receipt must originate from a dense state-conditioned "
+            "model (num_experts == 0, state_size > 0)."
+        )
+
+    if not isinstance(source_contracts, Mapping):
+        raise ContractError("Dense ablation receipt is missing training contracts.")
+    if (
+        source_contracts.get("training_mode") != STATE_CONDITIONED_MIX_MODE
+        or source_contracts.get("tokenizer_fingerprint")
+        != expected_tokenizer_fingerprint
+        or source_contracts.get("documents_sha256") != expected_documents_sha256
+        or source_contracts.get("stateful_turns_sha256")
+        != expected_stateful_turns_sha256
+        or source_contracts.get("state_schema_version") != expected_schema_version
+        or source_contracts.get("state_schema_fingerprint")
+        != expected_schema_fingerprint
+    ):
+        raise ContractError(
+            "Dense ablation receipt contracts do not match the current dataset, "
+            "tokenizer, or state schema."
+        )
+
+    if not isinstance(val_log_ppl, Mapping):
+        raise ContractError("Dense ablation receipt is missing val_log_ppl.")
+    no_state = _require_positive_finite_metric(
+        val_log_ppl.get("no_state"),
+        name="val_log_ppl['no_state']",
+    )
+    correct_state = _require_positive_finite_metric(
+        val_log_ppl.get("correct_state"),
+        name="val_log_ppl['correct_state']",
+    )
+    shuffled_state = _require_positive_finite_metric(
+        val_log_ppl.get("shuffled_state"),
+        name="val_log_ppl['shuffled_state']",
+    )
+    if not (correct_state < no_state and correct_state < shuffled_state):
+        raise ContractError(
+            "Dense ablation receipt does not authorise state_prior_scale > 0.0: "
+            f"correct_state ({correct_state:.6f}) must beat both no_state "
+            f"({no_state:.6f}) and shuffled_state ({shuffled_state:.6f})."
+        )
+    return receipt_digest
+
+
 def load_training_contracts(
     dataset_dir: Path,
     tokenizer_dir: Path,
@@ -410,12 +585,33 @@ def load_training_contracts(
     *,
     training_mode: str = TRAINING_MODE,
     readiness_report_path: Path | None = None,
+    dense_ablation_receipt_path: Path | None = None,
 ) -> tuple[AuroraTokenizer, TrainingContracts]:
+    validate_model_config(model_config)
     if training_mode not in SUPPORTED_TRAINING_MODES:
         raise ValueError(f"Unsupported training_mode {training_mode!r}.")
+    if model_config.state_prior_scale > 0.0:
+        if model_config.num_experts < 1:
+            raise ContractError(
+                "state_prior_scale > 0.0 requires an MoE model (num_experts > 0)."
+            )
+        if model_config.state_size < 1:
+            raise ContractError(
+                "state_prior_scale > 0.0 requires state conditioning (state_size > 0)."
+            )
+        if training_mode != STATE_CONDITIONED_MIX_MODE:
+            raise ContractError(
+                "state_prior_scale > 0.0 requires state_conditioned_mix mode, "
+                "a passing readiness report, and a verified dense ablation receipt."
+            )
     if training_mode == TRAINING_MODE and readiness_report_path is not None:
         raise ValueError(
             "readiness_report_path is supported only in state_conditioned_mix mode."
+        )
+    if training_mode == TRAINING_MODE and dense_ablation_receipt_path is not None:
+        raise ValueError(
+            "dense_ablation_receipt_path is supported only in "
+            "state_conditioned_mix mode."
         )
 
     dataset_dir = Path(dataset_dir)
@@ -500,6 +696,18 @@ def load_training_contracts(
     if not isinstance(schema_fingerprint, str) or not schema_fingerprint:
         raise ContractError("Model config lacks a state schema fingerprint.")
 
+    dense_ablation_receipt_hash: str | None = None
+    if model_config.state_prior_scale > 0.0 or dense_ablation_receipt_path is not None:
+        assert stateful_turns_hash is not None
+        dense_ablation_receipt_hash = validate_dense_ablation_receipt(
+            dense_ablation_receipt_path,
+            expected_tokenizer_fingerprint=tokenizer.fingerprint,
+            expected_documents_sha256=documents_hash,
+            expected_stateful_turns_sha256=stateful_turns_hash,
+            expected_schema_version=schema_version,
+            expected_schema_fingerprint=schema_fingerprint,
+        )
+
     contracts = TrainingContracts(
         training_mode=training_mode,
         tokenizer_fingerprint=tokenizer.fingerprint,
@@ -511,6 +719,7 @@ def load_training_contracts(
         stateful_turns_sha256=stateful_turns_hash,
         readiness_report_sha256=readiness_report_hash,
         activation_ceiling=activation_ceiling_contract,
+        dense_ablation_receipt_sha256=dense_ablation_receipt_hash,
     )
     return tokenizer, contracts
 
@@ -1041,16 +1250,141 @@ def _stack_stateful_batch(
     )
 
 
+@overload
 def _forward_model(
     model: AuroraLM,
     inputs: torch.Tensor,
     *,
     aurora_state: torch.Tensor | None = None,
     regulators: torch.Tensor | None = None,
-) -> torch.Tensor:
-    if model.state_encoder is None or aurora_state is None:
-        return model(inputs, aurora_state=None, regulators=None)
-    return model(inputs, aurora_state=aurora_state, regulators=regulators)
+    return_routing: Literal[False] = False,
+) -> torch.Tensor: ...
+
+
+@overload
+def _forward_model(
+    model: AuroraLM,
+    inputs: torch.Tensor,
+    *,
+    aurora_state: torch.Tensor | None = None,
+    regulators: torch.Tensor | None = None,
+    return_routing: Literal[True],
+) -> tuple[torch.Tensor, tuple[SparseMoEOutput, ...]]: ...
+
+
+def _forward_model(
+    model: AuroraLM,
+    inputs: torch.Tensor,
+    *,
+    aurora_state: torch.Tensor | None = None,
+    regulators: torch.Tensor | None = None,
+    return_routing: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, tuple[SparseMoEOutput, ...]]:
+    resolved_state = (
+        aurora_state
+        if model.state_encoder is not None and aurora_state is not None
+        else None
+    )
+    resolved_regs = regulators if resolved_state is not None else None
+    if return_routing:
+        return model(
+            inputs,
+            aurora_state=resolved_state,
+            regulators=resolved_regs,
+            return_routing=True,
+        )
+    return model(
+        inputs,
+        aurora_state=resolved_state,
+        regulators=resolved_regs,
+    )
+
+
+def compute_moe_auxiliary_losses(
+    routing_outputs: Sequence[SparseMoEOutput],
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if not routing_outputs:
+        raise TrainingError("MoE forward pass returned no routing telemetry.")
+    mean_balance_loss = torch.stack(
+        [layer_out.router.load_balancing_loss for layer_out in routing_outputs]
+    ).mean()
+    mean_z_loss = torch.stack(
+        [layer_out.router.router_z_loss for layer_out in routing_outputs]
+    ).mean()
+    return mean_balance_loss, mean_z_loss
+
+
+class _MoERoutingAccumulator:
+    """Accumulates token-weighted router entropy and dispatched expert loads."""
+
+    def __init__(self, *, num_layers: int, num_experts: int) -> None:
+        if num_layers < 1 or num_experts < 1:
+            raise ValueError("num_layers and num_experts must be positive.")
+        self.num_layers = num_layers
+        self.num_experts = num_experts
+        self.total_weight = 0
+        self.entropy_sums = [0.0] * num_layers
+        self.expert_counts = torch.zeros(
+            (num_layers, num_experts),
+            dtype=torch.long,
+        )
+
+    def update(
+        self,
+        routing_outputs: Sequence[SparseMoEOutput],
+        *,
+        weight: int,
+    ) -> None:
+        if weight < 1:
+            raise ValueError("weight must be positive.")
+        if len(routing_outputs) != self.num_layers:
+            raise TrainingError(
+                f"Expected {self.num_layers} MoE routing outputs, "
+                f"got {len(routing_outputs)}."
+            )
+        self.total_weight += weight
+        for layer_idx, output in enumerate(routing_outputs):
+            self.entropy_sums[layer_idx] += (
+                float(output.router.entropy.detach().item()) * weight
+            )
+            self.expert_counts[layer_idx] += output.dispatch.expert_counts.detach().to(
+                device="cpu",
+                dtype=torch.long,
+            )
+
+    def summary(self) -> dict[str, float]:
+        if self.total_weight < 1:
+            raise TrainingError("MoE routing accumulator recorded zero tokens.")
+        layer_entropies = [
+            total / float(self.total_weight) for total in self.entropy_sums
+        ]
+        mean_entropy = sum(layer_entropies) / float(self.num_layers)
+        min_entropy = min(layer_entropies)
+
+        min_ratio = float("inf")
+        max_ratio = 0.0
+        mean_share = 1.0 / float(self.num_experts)
+        layer_cvs: list[float] = []
+        for layer_idx in range(self.num_layers):
+            counts = self.expert_counts[layer_idx].tolist()
+            layer_total = sum(counts)
+            if layer_total < 1:
+                raise TrainingError("MoE layer dispatched zero assignments.")
+            ratios = [float(count) / float(layer_total) for count in counts]
+            min_ratio = min(min_ratio, min(ratios))
+            max_ratio = max(max_ratio, max(ratios))
+            variance = sum((ratio - mean_share) ** 2 for ratio in ratios) / float(
+                self.num_experts
+            )
+            layer_cvs.append(math.sqrt(variance) / mean_share)
+
+        return {
+            "mean_router_entropy": mean_entropy,
+            "min_layer_router_entropy": min_entropy,
+            "expert_load_min_ratio": min_ratio,
+            "expert_load_max_ratio": max_ratio,
+            "expert_load_cv": sum(layer_cvs) / float(self.num_layers),
+        }
 
 
 def causal_lm_loss(logits: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
@@ -1220,6 +1554,62 @@ def evaluate_state_ablations(
     return {name: total / total_tokens for name, total in totals.items()}
 
 
+@torch.no_grad()
+def evaluate_moe_routing(
+    model: AuroraLM,
+    dataset: PackedTokenDataset | StatefulTurnDataset,
+    *,
+    batch_size: int,
+    max_batches: int,
+    device: torch.device,
+    amp: str,
+) -> dict[str, float]:
+    if model.config.num_experts < 1:
+        raise ValueError("evaluate_moe_routing requires model.config.num_experts > 0.")
+    if batch_size < 1 or max_batches < 1:
+        raise ValueError("batch_size and max_batches must be at least 1.")
+
+    was_training = model.training
+    model.eval()
+    accumulator = _MoERoutingAccumulator(
+        num_layers=model.config.num_layers,
+        num_experts=model.config.num_experts,
+    )
+    for batch_index, start in enumerate(range(0, len(dataset), batch_size)):
+        if batch_index >= max_batches:
+            break
+        end = min(start + batch_size, len(dataset))
+        if isinstance(dataset, StatefulTurnDataset):
+            inputs, _, states, regs = _stack_stateful_batch(
+                dataset,
+                range(start, end),
+                device,
+            )
+            with _autocast_context(device, amp):
+                _, routing_outputs = _forward_model(
+                    model,
+                    inputs,
+                    aurora_state=states,
+                    regulators=regs,
+                    return_routing=True,
+                )
+        else:
+            inputs, _ = _stack_batch(dataset, range(start, end), device)
+            with _autocast_context(device, amp):
+                _, routing_outputs = _forward_model(
+                    model,
+                    inputs,
+                    aurora_state=None,
+                    regulators=None,
+                    return_routing=True,
+                )
+        accumulator.update(routing_outputs, weight=int(inputs.numel()))
+
+    if was_training:
+        model.train()
+    return accumulator.summary()
+
+
 def _capture_rng_state() -> dict[str, Any]:
     state: dict[str, Any] = {
         "python": random.getstate(),
@@ -1327,6 +1717,8 @@ def save_checkpoint(
     }
     if "val_log_ppl" in last_metrics:
         latest["val_log_ppl"] = dict(last_metrics["val_log_ppl"])
+    if "val_routing" in last_metrics:
+        latest["val_routing"] = dict(last_metrics["val_routing"])
     _atomic_write_bytes(
         run_dir / LATEST_CHECKPOINT_FILENAME,
         _json_bytes(latest),
@@ -1604,7 +1996,9 @@ def run_training(
     init_from: Path | None = None,
     stop_after_step: int | None = None,
     readiness_report_path: Path | None = None,
+    dense_ablation_receipt_path: Path | None = None,
 ) -> dict[str, Any]:
+    validate_model_config(model_config)
     validate_settings(settings)
     if eval_every < 1 or eval_batches < 1 or checkpoint_every < 1 or progress_every < 1:
         raise ValueError(
@@ -1628,6 +2022,7 @@ def run_training(
         model_config,
         training_mode=settings.training_mode,
         readiness_report_path=readiness_report_path,
+        dense_ablation_receipt_path=dense_ablation_receipt_path,
     )
     documents_path = dataset_dir / DOCUMENTS_FILENAME
     print("Packing deterministic train split...")
@@ -1812,7 +2207,19 @@ def run_training(
             group["lr"] = learning_rate
 
         optimizer.zero_grad(set_to_none=True)
+        is_moe = model_config.num_experts > 0
         step_loss = 0.0
+        step_ce_loss = 0.0
+        step_balance_loss = 0.0
+        step_z_loss = 0.0
+        step_routing: _MoERoutingAccumulator | None = (
+            _MoERoutingAccumulator(
+                num_layers=model_config.num_layers,
+                num_experts=model_config.num_experts,
+            )
+            if is_moe
+            else None
+        )
         tokens_processed = 0
         stateful_microbatches = 0
         step_started = time.perf_counter()
@@ -1823,6 +2230,8 @@ def run_training(
                 and stateful_sampler is not None
                 and is_stateful_microstep(micro_step, settings.state_mix_ratio)
             )
+            batch_states: torch.Tensor | None = None
+            batch_regs: torch.Tensor | None = None
             if use_stateful:
                 assert stateful_train_data is not None
                 assert stateful_sampler is not None
@@ -1833,7 +2242,35 @@ def run_training(
                     device,
                 )
                 stateful_microbatches += 1
-                with _autocast_context(device, settings.amp):
+            else:
+                indices = sampler.next_indices()
+                inputs, labels = _stack_batch(train_data, indices, device)
+
+            micro_tokens = int(inputs.numel())
+            with _autocast_context(device, settings.amp):
+                if is_moe:
+                    logits, routing_outputs = _forward_model(
+                        model,
+                        inputs,
+                        aurora_state=batch_states,
+                        regulators=batch_regs,
+                        return_routing=True,
+                    )
+                    ce_loss = causal_lm_loss(logits, labels)
+                    mean_balance_loss, mean_z_loss = compute_moe_auxiliary_losses(
+                        routing_outputs
+                    )
+                    loss = (
+                        ce_loss
+                        + model_config.aux_loss_weight * mean_balance_loss
+                        + model_config.router_z_loss_weight * mean_z_loss
+                    )
+                    assert step_routing is not None
+                    step_routing.update(routing_outputs, weight=micro_tokens)
+                    step_ce_loss += float(ce_loss.detach().item())
+                    step_balance_loss += float(mean_balance_loss.detach().item())
+                    step_z_loss += float(mean_z_loss.detach().item())
+                else:
                     logits = _forward_model(
                         model,
                         inputs,
@@ -1841,15 +2278,9 @@ def run_training(
                         regulators=batch_regs,
                     )
                     loss = causal_lm_loss(logits, labels)
-                    scaled_loss = loss / settings.gradient_accumulation
-            else:
-                indices = sampler.next_indices()
-                inputs, labels = _stack_batch(train_data, indices, device)
-                with _autocast_context(device, settings.amp):
-                    logits = model(inputs, aurora_state=None)
-                    loss = causal_lm_loss(logits, labels)
-                    scaled_loss = loss / settings.gradient_accumulation
-            tokens_processed += int(inputs.numel())
+                scaled_loss = loss / settings.gradient_accumulation
+
+            tokens_processed += micro_tokens
             scaler.scale(scaled_loss).backward()
             step_loss += float(loss.detach().item())
 
@@ -1871,6 +2302,16 @@ def run_training(
             "tokens_per_second": tokens_processed / elapsed,
             "sampler_epoch": sampler.epoch,
         }
+        if step_routing is not None:
+            routing_summary = step_routing.summary()
+            last_metrics["train_ce_loss"] = (
+                step_ce_loss / settings.gradient_accumulation
+            )
+            last_metrics["load_balancing_loss"] = (
+                step_balance_loss / settings.gradient_accumulation
+            )
+            last_metrics["router_z_loss"] = step_z_loss / settings.gradient_accumulation
+            last_metrics.update(routing_summary)
         if stateful_sampler is not None:
             last_metrics["stateful_sampler_epoch"] = stateful_sampler.epoch
             last_metrics["stateful_microbatches"] = stateful_microbatches
@@ -1935,6 +2376,20 @@ def run_training(
                     f"correct={val_log_ppl['correct_state']:.4f},"
                     f"shuffled={val_log_ppl['shuffled_state']:.4f})"
                 )
+            if model_config.num_experts > 0:
+                routing_eval_data: PackedTokenDataset | StatefulTurnDataset = (
+                    stateful_validation_data
+                    if stateful_validation_data is not None
+                    else validation_data
+                )
+                last_metrics["val_routing"] = evaluate_moe_routing(
+                    model,
+                    routing_eval_data,
+                    batch_size=min(settings.batch_size, len(routing_eval_data)),
+                    max_batches=eval_batches,
+                    device=device,
+                    amp=settings.amp,
+                )
             _append_metric(metrics_path, last_metrics)
             print(
                 f"step {completed_steps:>6}/{settings.max_steps} "
@@ -1994,7 +2449,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--model-config",
         choices=tuple(MODEL_CONFIG_PRESETS),
         default="pilot",
-        help="Named model preset to train (pilot or control_pilot).",
+        help="Named model preset to train (pilot, control_pilot, or moe_pilot).",
     )
     parser.add_argument(
         "--training-mode",
@@ -2016,6 +2471,32 @@ def _build_parser() -> argparse.ArgumentParser:
         help=(
             "Passing two-gate readiness report JSON required by "
             "state_conditioned_mix mode."
+        ),
+    )
+    parser.add_argument(
+        "--dense-ablation-receipt",
+        type=Path,
+        help=(
+            "Verified dense ablation run directory or JSON receipt required "
+            "when state_prior_scale > 0.0."
+        ),
+    )
+    parser.add_argument(
+        "--aux-loss-weight",
+        type=float,
+        help="Override MoE router load-balancing auxiliary loss weight.",
+    )
+    parser.add_argument(
+        "--router-z-loss-weight",
+        type=float,
+        help="Override MoE router z-loss regularisation weight.",
+    )
+    parser.add_argument(
+        "--state-prior-scale",
+        type=float,
+        help=(
+            "Override MoE state routing-prior scale (requires readiness report "
+            "and dense ablation receipt when > 0.0)."
         ),
     )
     parser.add_argument(
@@ -2094,6 +2575,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         torch.set_num_threads(args.cpu_threads)
 
     model_config = MODEL_CONFIG_PRESETS[args.model_config]
+    config_overrides: dict[str, Any] = {}
+    if args.aux_loss_weight is not None:
+        config_overrides["aux_loss_weight"] = args.aux_loss_weight
+    if args.router_z_loss_weight is not None:
+        config_overrides["router_z_loss_weight"] = args.router_z_loss_weight
+    if args.state_prior_scale is not None:
+        config_overrides["state_prior_scale"] = args.state_prior_scale
+    if config_overrides:
+        model_config = replace(model_config, **config_overrides)
     if args.state_mix_ratio is None:
         state_mix_ratio = (
             DEFAULT_STATE_MIX_RATIO
@@ -2136,6 +2626,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         init_from=args.init_from,
         stop_after_step=args.stop_after_step,
         readiness_report_path=args.readiness_report,
+        dense_ablation_receipt_path=args.dense_ablation_receipt,
     )
     print(
         f"Training stopped cleanly at step {result['completed_steps']}. "

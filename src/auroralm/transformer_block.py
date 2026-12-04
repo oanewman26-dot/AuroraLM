@@ -1,3 +1,5 @@
+import math
+
 import torch.nn as nn
 
 from auroralm.experts import SparseMoE
@@ -80,14 +82,25 @@ class TransformerBlock(nn.Module):
         self.attn_norm = RMSNorm(config.hidden_size)
         self.ffn_norm = RMSNorm(config.hidden_size)
 
+        state_prior_scale = getattr(config, "state_prior_scale", 0.0)
+        if (
+            isinstance(state_prior_scale, bool)
+            or not isinstance(state_prior_scale, (int, float))
+            or not math.isfinite(float(state_prior_scale))
+            or float(state_prior_scale) < 0.0
+        ):
+            raise ValueError("state_prior_scale must be a non-negative finite float.")
+
         # Attention + dense or sparse FFN
         self.attn = GroupedQueryAttention(config)
         self.is_moe = getattr(config, "num_experts", 0) > 0
         if self.is_moe:
-            # State routing influence remains zero until the state-material
-            # readiness gate is cleared. The prior is still accepted so its
-            # zero contribution remains visible in the computation graph.
-            self.ffn = SparseMoE(config, state_prior_scale=0.0)
+            # State routing influence defaults to zero until the state-material
+            # and dense-ablation readiness gates authorise a positive scale.
+            self.ffn = SparseMoE(
+                config,
+                state_prior_scale=float(state_prior_scale),
+            )
         else:
             self.ffn = SwiGLU(config)
 

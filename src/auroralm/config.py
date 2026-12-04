@@ -146,6 +146,9 @@ class AuroraLMConfig:
     num_experts: int = 0  # 0 = dense FFN, no MoE
     top_k_experts: int = 2
     expert_capacity_factor: float = 1.0
+    aux_loss_weight: float = 0.01
+    router_z_loss_weight: float = 0.001
+    state_prior_scale: float = 0.0
 
     # --- Normalisation ---
     rms_norm_eps: float = 1e-6
