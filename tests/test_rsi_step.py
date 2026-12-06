@@ -17,6 +17,11 @@ from auroralm.config import (
     REGULATOR_NAMES,
     AuroraLMConfig,
 )
+from auroralm.dataset import (
+    SYNTHETIC_ALIGNMENT_QUALITY,
+    SYNTHETIC_ROLLOUT_SOURCE,
+    SYNTHETIC_ROLLOUTS_FILENAME,
+)
 from auroralm.readiness_gate import (
     AUDIT_FORMAT_VERSION,
     BLIND_SEED,
@@ -557,6 +562,80 @@ class TestRSIStep(unittest.TestCase):
             )
             validate_rsi_receipt(receipt)
             self.assertIsNone(receipt["val_log_ppl"]["correct_state"])
+
+    def test_rsi_step_ablates_zero_vs_nonzero_distill_mix_ratio_on_same_manifest(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            dataset_dir, tokenizer_dir, moe_config, report_path = _write_rsi_fixture(
+                root
+            )
+            synth_rows = []
+            for idx in range(2):
+                row = _stateful_row(
+                    split="train",
+                    session_id=f"synth-{idx}",
+                    timestamp=f"2026-12-06T01:00:0{idx + 1}+00:00",
+                    variant=idx,
+                )
+                row["source"] = SYNTHETIC_ROLLOUT_SOURCE
+                row["alignment_quality"] = SYNTHETIC_ALIGNMENT_QUALITY
+                row["aurora_state"]["source"] = SYNTHETIC_ROLLOUT_SOURCE
+                synth_rows.append(row)
+            synth_path = dataset_dir / SYNTHETIC_ROLLOUTS_FILENAME
+            synth_path.write_text(
+                "".join(json.dumps(r, sort_keys=True) + "\n" for r in synth_rows),
+                encoding="utf-8",
+            )
+            manifest = json.loads(
+                (dataset_dir / "manifest.json").read_text(encoding="utf-8")
+            )
+            manifest["outputs"][SYNTHETIC_ROLLOUTS_FILENAME] = _descriptor(synth_path)
+            _write_json(dataset_dir / "manifest.json", manifest)
+
+            runs_root = root / "runs"
+            r0 = run_rsi_step(
+                step_id="distill_00",
+                dataset_dir=dataset_dir,
+                tokenizer_dir=tokenizer_dir,
+                runs_root=runs_root,
+                model_config=moe_config,
+                settings=_tiny_settings(
+                    max_steps=4,
+                    state_mix_ratio=0.25,
+                    distill_mix_ratio=0.0,
+                ),
+                device=torch.device("cpu"),
+                eval_every=2,
+                eval_batches=2,
+                readiness_report_path=report_path,
+            )
+            r20 = run_rsi_step(
+                step_id="distill_20",
+                dataset_dir=dataset_dir,
+                tokenizer_dir=tokenizer_dir,
+                runs_root=runs_root,
+                model_config=moe_config,
+                settings=_tiny_settings(
+                    max_steps=4,
+                    state_mix_ratio=0.25,
+                    distill_mix_ratio=0.20,
+                ),
+                device=torch.device("cpu"),
+                eval_every=2,
+                eval_batches=2,
+                readiness_report_path=report_path,
+            )
+            validate_rsi_receipt(r0)
+            validate_rsi_receipt(r20)
+            self.assertIsNone(r0["synthetic_rollouts_sha256"])
+            self.assertEqual(r20["synthetic_rollouts_sha256"], sha256_file(synth_path))
+            self.assertIn("--distill-mix-ratio 0.2", r20["reproduce_command"])
+            self.assertEqual(
+                r0["dataset_manifest_sha256"],
+                r20["dataset_manifest_sha256"],
+            )
 
 
 if __name__ == "__main__":

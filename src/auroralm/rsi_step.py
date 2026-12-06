@@ -226,6 +226,8 @@ def build_reproduce_command(
     ]
     if settings.training_mode == STATE_CONDITIONED_MIX_MODE:
         parts.extend(["--state-mix-ratio", repr(settings.state_mix_ratio)])
+    if settings.distill_mix_ratio > 0.0:
+        parts.extend(["--distill-mix-ratio", repr(settings.distill_mix_ratio)])
     if readiness_report_path is not None:
         parts.extend(["--readiness-report", _cli_path(readiness_report_path)])
     if dense_ablation_receipt_path is not None:
@@ -325,6 +327,19 @@ def validate_rsi_receipt(receipt: Mapping[str, Any]) -> None:
             raise RSIError("rsi_receipt stateful_turns_sha256 is missing or invalid.")
         if not _is_sha256(receipt.get("readiness_report_sha256")):
             raise RSIError("rsi_receipt readiness_report_sha256 is missing or invalid.")
+    settings_map = receipt.get("settings")
+    if isinstance(settings_map, Mapping):
+        raw_distill = settings_map.get("distill_mix_ratio", 0.0)
+        if (
+            isinstance(raw_distill, (int, float))
+            and not isinstance(raw_distill, bool)
+            and float(raw_distill) > 0.0
+            and not _is_sha256(receipt.get("synthetic_rollouts_sha256"))
+        ):
+            raise RSIError(
+                "rsi_receipt synthetic_rollouts_sha256 is required when "
+                "distill_mix_ratio > 0.0."
+            )
 
     for metric_key in (
         "routing_entropy_min",
@@ -493,6 +508,7 @@ def run_rsi_step(
             training_mode=settings.training_mode,
             readiness_report_path=effective_readiness_path,
             dense_ablation_receipt_path=dense_ablation_receipt_path,
+            distill_mix_ratio=settings.distill_mix_ratio,
         )
 
         # --- Step B: Candidate MoE Training & Atomic candidate.pt ---
@@ -609,6 +625,7 @@ def run_rsi_step(
         "dense_ablation_receipt_sha256": contracts_dict.get(
             "dense_ablation_receipt_sha256"
         ),
+        "synthetic_rollouts_sha256": contracts_dict.get("synthetic_rollouts_sha256"),
         "config": asdict(synced_config),
         "settings": asdict(settings),
         "completed_steps": completed_steps,
@@ -665,6 +682,7 @@ def _build_parser() -> argparse.ArgumentParser:
         default=STATE_CONDITIONED_MIX_MODE,
     )
     parser.add_argument("--state-mix-ratio", type=float)
+    parser.add_argument("--distill-mix-ratio", type=float, default=0.0)
     parser.add_argument("--readiness-report", type=Path)
     parser.add_argument("--base-candidate-run", type=Path)
     parser.add_argument("--base-baseline-run", type=Path)
@@ -767,6 +785,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         max_validation_documents=args.max_validation_documents,
         training_mode=args.training_mode,
         state_mix_ratio=state_mix_ratio,
+        distill_mix_ratio=args.distill_mix_ratio,
     )
     receipt = run_rsi_step(
         step_id=args.step_id,
