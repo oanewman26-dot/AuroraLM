@@ -28,19 +28,23 @@ from math import isfinite
 from pathlib import Path
 from typing import Any
 
-from auroralm.config import REGULATOR_NAMES, REGULATOR_RANGES
-from auroralm.state_schema import AuroraState171
+from auroralm.config import ACTIVATION_CEILING, REGULATOR_NAMES, REGULATOR_RANGES
+from auroralm.state_schema import STATE_SOURCE, AuroraState171
 
 DATASET_FORMAT_VERSION = 1
 DEFAULT_SEED = "aurora-dataset-v1"
 DEFAULT_VALIDATION_FRACTION = 0.10
 DEFAULT_MIN_CHARS = 3
 SESSION_GLOB = "aurora_training_*.jsonl"
+SYNTHETIC_ROLLOUT_SOURCE = "soup_teacher_rollout_v1"
+SYNTHETIC_ALIGNMENT_QUALITY = "synthetic_teacher_rollout"
+SYNTHETIC_ROLLOUTS_FILENAME = "synthetic_rollouts.jsonl"
 
 OUTPUT_FILENAMES = (
     "documents.jsonl",
     "legacy_turns.jsonl",
     "stateful_turns.jsonl",
+    SYNTHETIC_ROLLOUTS_FILENAME,
     "tokenizer_corpus.txt",
     "manifest.json",
 )
@@ -494,6 +498,175 @@ def extract_stateful_sessions(
     return records, sources
 
 
+def _validate_synthetic_rollout_record(
+    record: Any,
+    *,
+    filename: str,
+    line_number: int,
+    seed: str,
+    validation_fraction: float,
+) -> dict[str, Any]:
+    location = f"{filename}:{line_number}"
+    if not isinstance(record, Mapping):
+        raise DatasetError(f"{location} is not a JSON object")
+
+    source = clean_text(record.get("source"))
+    if source != SYNTHETIC_ROLLOUT_SOURCE:
+        raise DatasetError(
+            f"{location} synthetic rollout source must be "
+            f"{SYNTHETIC_ROLLOUT_SOURCE!r}, got {source!r}"
+        )
+
+    alignment = record.get("alignment_quality", SYNTHETIC_ALIGNMENT_QUALITY)
+    if alignment != SYNTHETIC_ALIGNMENT_QUALITY:
+        raise DatasetError(
+            f"{location} alignment_quality must be "
+            f"{SYNTHETIC_ALIGNMENT_QUALITY!r}, got {alignment!r}"
+        )
+
+    input_text = clean_text(record.get("input_text"))
+    if not input_text:
+        raise DatasetError(f"{location} has no usable input_text")
+
+    raw_output = record.get("output_text")
+    if not isinstance(raw_output, str):
+        raise DatasetError(f"{location} synthetic rollout requires string output_text")
+    output_text = clean_text(raw_output)
+    if not output_text:
+        raise DatasetError(f"{location} has no usable output_text")
+
+    expressed = record.get("expressed", True)
+    if expressed is not True:
+        raise DatasetError(f"{location} synthetic rollout must have expressed=true")
+
+    state_record = record.get("aurora_state")
+    if not isinstance(state_record, Mapping):
+        raise DatasetError(f"{location} has no Aurora state record")
+    try:
+        state = AuroraState171.from_record(state_record)
+    except (TypeError, ValueError) as exc:
+        raise DatasetError(f"{location} has an invalid Aurora state") from exc
+
+    if state.source == STATE_SOURCE or state.source != SYNTHETIC_ROLLOUT_SOURCE:
+        raise DatasetError(
+            f"{location} synthetic rollout aurora_state.source must be "
+            f"{SYNTHETIC_ROLLOUT_SOURCE!r} (never {STATE_SOURCE!r})"
+        )
+    try:
+        state.normalised_values(
+            activation_ceiling=ACTIVATION_CEILING,
+            clip=False,
+        )
+    except (TypeError, ValueError) as exc:
+        raise DatasetError(
+            f"{location} state violates frozen calibration ceiling: {exc}"
+        ) from exc
+
+    regulators = _validate_regulators(
+        record.get(CAPTURE_REGULATORS_KEY),
+        location=location,
+    )
+
+    raw_turn = record.get("turn", line_number)
+    if isinstance(raw_turn, bool) or not isinstance(raw_turn, int) or raw_turn < 0:
+        raise DatasetError(f"{location} turn must be a non-negative integer")
+
+    timestamp = record.get("timestamp", state.captured_at)
+    if not isinstance(timestamp, str) or not timestamp.strip():
+        raise DatasetError(f"{location} timestamp must be a non-empty string")
+
+    session_id = (
+        clean_text(record.get("rollout_group") or record.get("session_id"))
+        or Path(filename).stem
+    )
+    identity_payload = json.dumps(
+        {
+            "source": SYNTHETIC_ROLLOUT_SOURCE,
+            "session_id": session_id,
+            "turn": raw_turn,
+            "timestamp": timestamp,
+            "input_sha256": text_fingerprint(input_text),
+            "output_sha256": text_fingerprint(output_text),
+            "state_sha256": _sha256_bytes(
+                json.dumps(state.values, separators=(",", ":")).encode("utf-8")
+            ),
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    record_id = _sha256_bytes(identity_payload.encode("utf-8"))
+    teacher_model = clean_text(record.get("teacher_model")) or None
+
+    return {
+        "format_version": DATASET_FORMAT_VERSION,
+        "record_id": f"synthetic-rollout-{record_id[:24]}",
+        "split": assign_split(
+            f"synthetic-session:{session_id}",
+            seed=seed,
+            validation_fraction=validation_fraction,
+        ),
+        "source": SYNTHETIC_ROLLOUT_SOURCE,
+        "session_id": session_id,
+        "turn": raw_turn,
+        "timestamp": timestamp,
+        "input_text": input_text,
+        "output_text": output_text,
+        "expressed": True,
+        "alignment_quality": SYNTHETIC_ALIGNMENT_QUALITY,
+        "aurora_state": state.to_record(),
+        "regulators": regulators,
+        "teacher_model": teacher_model,
+    }
+
+
+def extract_synthetic_rollouts(
+    paths: Iterable[Path],
+    *,
+    seed: str,
+    validation_fraction: float,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    records: list[dict[str, Any]] = []
+    sources: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+
+    for path in sorted(paths, key=lambda value: str(value)):
+        if not path.is_file():
+            raise DatasetError(f"Synthetic rollouts file not found: {path}")
+        sources.append(_source_descriptor(path, "synthetic_teacher_rollout_jsonl"))
+        try:
+            lines = path.read_text(encoding="utf-8").splitlines()
+        except (OSError, UnicodeDecodeError) as exc:
+            raise DatasetError(
+                f"Could not read UTF-8 synthetic rollouts file {path.name}"
+            ) from exc
+
+        for line_number, line in enumerate(lines, start=1):
+            if not line.strip():
+                continue
+            try:
+                raw_record = json.loads(line)
+            except json.JSONDecodeError as exc:
+                raise DatasetError(
+                    f"{path.name}:{line_number} is invalid JSON"
+                ) from exc
+            validated = _validate_synthetic_rollout_record(
+                raw_record,
+                filename=path.name,
+                line_number=line_number,
+                seed=seed,
+                validation_fraction=validation_fraction,
+            )
+            if validated["record_id"] in seen_ids:
+                raise DatasetError(
+                    f"Duplicate synthetic rollout identity in {path.name}:{line_number}"
+                )
+            seen_ids.add(validated["record_id"])
+            records.append(validated)
+
+    records.sort(key=lambda row: (row["session_id"], row["turn"], row["record_id"]))
+    return records, sources
+
+
 def extract_general_text(
     paths: Iterable[Path],
     documents: DocumentAccumulator,
@@ -579,10 +752,11 @@ def _atomic_write(path: Path, data: bytes) -> None:
 
 def prepare_dataset(
     *,
-    journal_path: Path | None,
-    memories_path: Path | None,
+    journal_path: Path | None = None,
+    memories_path: Path | None = None,
     sessions_dir: Path | None = None,
     general_text_paths: Sequence[Path] = (),
+    synthetic_rollout_paths: Sequence[Path] = (),
     seed: str = DEFAULT_SEED,
     validation_fraction: float = DEFAULT_VALIDATION_FRACTION,
     min_chars: int = DEFAULT_MIN_CHARS,
@@ -593,6 +767,7 @@ def prepare_dataset(
         and memories_path is None
         and sessions_dir is None
         and not general_text_paths
+        and not synthetic_rollout_paths
     ):
         raise DatasetError("At least one input source is required")
     if min_chars < 1:
@@ -634,6 +809,12 @@ def prepare_dataset(
         validation_fraction=validation_fraction,
     )
     sources.extend(session_sources)
+    synthetic_rollouts, rollout_sources = extract_synthetic_rollouts(
+        synthetic_rollout_paths,
+        seed=seed,
+        validation_fraction=validation_fraction,
+    )
+    sources.extend(rollout_sources)
 
     document_records = documents.records(
         seed=seed,
@@ -663,6 +844,12 @@ def prepare_dataset(
             "splits": _split_counts(stateful_turns),
             "alignment_quality": "exact_turn_capture",
         },
+        "synthetic_rollouts": {
+            "total": len(synthetic_rollouts),
+            "splits": _split_counts(synthetic_rollouts),
+            "alignment_quality": SYNTHETIC_ALIGNMENT_QUALITY,
+            "source": SYNTHETIC_ROLLOUT_SOURCE,
+        },
         "tokenizer_train_texts": len(tokenizer_texts),
     }
 
@@ -670,6 +857,7 @@ def prepare_dataset(
         "documents": document_records,
         "legacy_turns": legacy_turns,
         "stateful_turns": stateful_turns,
+        "synthetic_rollouts": synthetic_rollouts,
         "tokenizer_texts": tokenizer_texts,
         "sources": sources,
         "summary": summary,
@@ -699,6 +887,7 @@ def write_dataset(
     documents_bytes = _jsonl_bytes(prepared["documents"])
     legacy_bytes = _jsonl_bytes(prepared["legacy_turns"])
     stateful_bytes = _jsonl_bytes(prepared["stateful_turns"])
+    synthetic_bytes = _jsonl_bytes(prepared.get("synthetic_rollouts", ()))
     tokenizer_bytes = (
         "\n".join(prepared["tokenizer_texts"]) + "\n"
         if prepared["tokenizer_texts"]
@@ -709,6 +898,7 @@ def write_dataset(
         "documents.jsonl": documents_bytes,
         "legacy_turns.jsonl": legacy_bytes,
         "stateful_turns.jsonl": stateful_bytes,
+        SYNTHETIC_ROLLOUTS_FILENAME: synthetic_bytes,
         "tokenizer_corpus.txt": tokenizer_bytes,
     }
     for name, payload in payloads.items():
@@ -729,6 +919,8 @@ def write_dataset(
                 "session.input_text",
                 "session.output_text",
                 "general_text",
+                "synthetic_rollouts.input_text",
+                "synthetic_rollouts.output_text",
             ],
             "excluded_fields": [
                 "embedding",
@@ -742,6 +934,11 @@ def write_dataset(
             "legacy_turn_policy": (
                 "kept separate and tagged legacy_unverified; never represented "
                 "as exact state-aligned supervision"
+            ),
+            "synthetic_rollout_policy": (
+                f"kept separate in {SYNTHETIC_ROLLOUTS_FILENAME} under "
+                f"source={SYNTHETIC_ROLLOUT_SOURCE}; never written to "
+                "stateful_turns.jsonl or counted toward readiness Gate 2"
             ),
         },
         "outputs": {
@@ -776,6 +973,16 @@ def _add_source_arguments(parser: argparse.ArgumentParser) -> None:
         action="append",
         default=[],
         help="UTF-8 general-corpus text file; repeat for multiple files.",
+    )
+    parser.add_argument(
+        "--synthetic-rollouts",
+        type=Path,
+        action="append",
+        default=[],
+        help=(
+            "Calibrated teacher rollout JSONL (source=soup_teacher_rollout_v1); "
+            "repeat for multiple files."
+        ),
     )
     parser.add_argument("--seed", default=DEFAULT_SEED)
     parser.add_argument(
@@ -812,6 +1019,7 @@ def _prepare_from_args(args: argparse.Namespace) -> dict[str, Any]:
         memories_path=args.memories,
         sessions_dir=args.sessions_dir,
         general_text_paths=args.general_text,
+        synthetic_rollout_paths=args.synthetic_rollouts,
         seed=args.seed,
         validation_fraction=args.validation_fraction,
         min_chars=args.min_chars,
