@@ -56,7 +56,14 @@ from auroralm.config import (
     REGULATOR_NAMES,
     AuroraLMConfig,
 )
-from auroralm.dataset import DatasetError, _validate_regulators, clean_text
+from auroralm.dataset import (
+    SYNTHETIC_ALIGNMENT_QUALITY,
+    SYNTHETIC_ROLLOUT_SOURCE,
+    SYNTHETIC_ROLLOUTS_FILENAME,
+    DatasetError,
+    _validate_regulators,
+    clean_text,
+)
 from auroralm.experts import SparseMoEOutput
 from auroralm.NN import AuroraLM
 from auroralm.readiness_gate import (
@@ -123,6 +130,7 @@ class TrainingSettings:
     max_validation_documents: int | None
     training_mode: str = TRAINING_MODE
     state_mix_ratio: float = 0.0
+    distill_mix_ratio: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -138,6 +146,7 @@ class TrainingContracts:
     readiness_report_sha256: str | None = None
     activation_ceiling: float | None = None
     dense_ablation_receipt_sha256: str | None = None
+    synthetic_rollouts_sha256: str | None = None
 
 
 @dataclass(frozen=True)
@@ -283,16 +292,33 @@ def validate_settings(settings: TrainingSettings) -> None:
         float(settings.state_mix_ratio)
     ):
         raise ValueError("state_mix_ratio must be a finite float.")
+    if isinstance(settings.distill_mix_ratio, bool) or not math.isfinite(
+        float(settings.distill_mix_ratio)
+    ):
+        raise ValueError("distill_mix_ratio must be a finite float.")
     if settings.training_mode == TRAINING_MODE:
         if settings.state_mix_ratio != 0.0:
             raise ValueError(
                 "state_mix_ratio must be 0.0 when training_mode is dense_neutral_state."
             )
-    elif not 0.0 < settings.state_mix_ratio <= 1.0:
-        raise ValueError(
-            "state_mix_ratio must be in (0.0, 1.0] when training_mode is "
-            "state_conditioned_mix."
-        )
+        if settings.distill_mix_ratio != 0.0:
+            raise ValueError(
+                "distill_mix_ratio must be 0.0 when training_mode is "
+                "dense_neutral_state."
+            )
+    else:
+        if not 0.0 < settings.state_mix_ratio <= 1.0:
+            raise ValueError(
+                "state_mix_ratio must be in (0.0, 1.0] when training_mode is "
+                "state_conditioned_mix."
+            )
+        if not 0.0 <= settings.distill_mix_ratio < 1.0:
+            raise ValueError(
+                "distill_mix_ratio must be in [0.0, 1.0) when training_mode is "
+                "state_conditioned_mix."
+            )
+        if settings.state_mix_ratio + settings.distill_mix_ratio > 1.0 + 1e-12:
+            raise ValueError("state_mix_ratio + distill_mix_ratio cannot exceed 1.0.")
 
 
 def resolve_device(requested: str) -> torch.device:
@@ -586,10 +612,21 @@ def load_training_contracts(
     training_mode: str = TRAINING_MODE,
     readiness_report_path: Path | None = None,
     dense_ablation_receipt_path: Path | None = None,
+    distill_mix_ratio: float = 0.0,
 ) -> tuple[AuroraTokenizer, TrainingContracts]:
     validate_model_config(model_config)
     if training_mode not in SUPPORTED_TRAINING_MODES:
         raise ValueError(f"Unsupported training_mode {training_mode!r}.")
+    if isinstance(distill_mix_ratio, bool) or not math.isfinite(
+        float(distill_mix_ratio)
+    ):
+        raise ValueError("distill_mix_ratio must be a finite float.")
+    if distill_mix_ratio < 0.0 or distill_mix_ratio >= 1.0:
+        raise ValueError("distill_mix_ratio must be in [0.0, 1.0).")
+    if training_mode == TRAINING_MODE and distill_mix_ratio > 0.0:
+        raise ValueError(
+            "distill_mix_ratio > 0.0 is supported only in state_conditioned_mix mode."
+        )
     if model_config.state_prior_scale > 0.0:
         if model_config.num_experts < 1:
             raise ContractError(
@@ -637,6 +674,7 @@ def load_training_contracts(
     stateful_turns_hash: str | None = None
     readiness_report_hash: str | None = None
     activation_ceiling_contract: float | None = None
+    synthetic_rollouts_hash: str | None = None
     if training_mode == STATE_CONDITIONED_MIX_MODE:
         stateful_descriptor = outputs.get(STATEFUL_TURNS_FILENAME)
         if not isinstance(stateful_descriptor, dict):
@@ -648,6 +686,18 @@ def load_training_contracts(
             stateful_descriptor,
             label="Stateful turns file",
         )
+        if distill_mix_ratio > 0.0:
+            synthetic_descriptor = outputs.get(SYNTHETIC_ROLLOUTS_FILENAME)
+            if not isinstance(synthetic_descriptor, dict):
+                raise ContractError(
+                    f"{dataset_manifest_path} does not describe "
+                    f"{SYNTHETIC_ROLLOUTS_FILENAME}."
+                )
+            synthetic_rollouts_hash = _validate_file_descriptor(
+                dataset_dir / SYNTHETIC_ROLLOUTS_FILENAME,
+                synthetic_descriptor,
+                label="Synthetic rollouts file",
+            )
         if model_config.state_size > 0:
             if model_config.source_state_dim != EMOTION_COUNT:
                 raise ContractError(
@@ -720,6 +770,7 @@ def load_training_contracts(
         readiness_report_sha256=readiness_report_hash,
         activation_ceiling=activation_ceiling_contract,
         dense_ablation_receipt_sha256=dense_ablation_receipt_hash,
+        synthetic_rollouts_sha256=synthetic_rollouts_hash,
     )
     return tokenizer, contracts
 
@@ -1104,6 +1155,114 @@ def build_stateful_dataset(
     )
 
 
+def build_synthetic_rollout_dataset(
+    synthetic_rollouts_path: Path,
+    tokenizer: AuroraTokenizer,
+    *,
+    context_length: int,
+    activation_ceiling: float = ACTIVATION_CEILING,
+) -> StatefulTurnDataset:
+    input_rows: list[list[int]] = []
+    label_rows: list[list[int]] = []
+    state_rows: list[tuple[float, ...]] = []
+    regulator_rows: list[list[float]] = []
+    state_keys: list[str] = []
+    truncated_count = 0
+
+    with Path(synthetic_rollouts_path).open("r", encoding="utf-8") as handle:
+        for line_number, line in enumerate(handle, start=1):
+            if not line.strip():
+                continue
+            location = f"{synthetic_rollouts_path}:{line_number}"
+            try:
+                record = json.loads(line)
+            except json.JSONDecodeError as exc:
+                raise ContractError(f"Invalid JSON in {location}.") from exc
+            if not isinstance(record, dict):
+                raise ContractError(f"Non-object record in {location}.")
+            row_split = record.get("split")
+            if row_split not in {"train", "validation"}:
+                raise ContractError(f"Invalid split in {location}.")
+            if record.get("source") != SYNTHETIC_ROLLOUT_SOURCE:
+                raise ContractError(
+                    f"{location} source must be {SYNTHETIC_ROLLOUT_SOURCE!r}."
+                )
+            if record.get("alignment_quality") != SYNTHETIC_ALIGNMENT_QUALITY:
+                raise ContractError(
+                    f"{location} alignment_quality must be "
+                    f"{SYNTHETIC_ALIGNMENT_QUALITY!r}."
+                )
+
+            state_record = record.get("aurora_state")
+            if not isinstance(state_record, Mapping):
+                raise ContractError(f"{location} is missing aurora_state.")
+            try:
+                state = AuroraState171.from_record(state_record)
+                normalised_state = state.normalised_values(
+                    activation_ceiling=activation_ceiling,
+                    clip=False,
+                )
+            except (TypeError, ValueError) as exc:
+                raise ContractError(
+                    f"{location} violates state or calibration contract: {exc}"
+                ) from exc
+            if state.source != SYNTHETIC_ROLLOUT_SOURCE:
+                raise ContractError(
+                    f"{location} state source must be {SYNTHETIC_ROLLOUT_SOURCE!r}."
+                )
+
+            try:
+                validated_regs = _validate_regulators(
+                    record.get("regulators"),
+                    location=location,
+                )
+            except DatasetError as exc:
+                raise ContractError(str(exc)) from exc
+
+            input_text = clean_text(record.get("input_text"))
+            raw_output = record.get("output_text")
+            output_text = clean_text(raw_output) if isinstance(raw_output, str) else ""
+            if not input_text or not output_text or record.get("expressed") is not True:
+                raise ContractError(
+                    f"{location} synthetic rollout requires expressed input/output text."
+                )
+
+            if row_split != "train":
+                continue
+
+            encoded_in, encoded_lbl, was_truncated = _encode_stateful_turn(
+                tokenizer,
+                input_text,
+                output_text,
+                context_length=context_length,
+            )
+            if was_truncated:
+                truncated_count += 1
+            input_rows.append(encoded_in)
+            label_rows.append(encoded_lbl)
+            state_rows.append(normalised_state)
+            regulator_rows.append([validated_regs[name] for name in REGULATOR_NAMES])
+            state_keys.append(
+                hashlib.sha256(
+                    json.dumps(state.values, separators=(",", ":")).encode("utf-8")
+                ).hexdigest()
+            )
+
+    if not input_rows:
+        raise TrainingError("The dataset contains no usable train synthetic rollouts.")
+
+    return StatefulTurnDataset(
+        inputs=torch.tensor(input_rows, dtype=torch.long),
+        labels=torch.tensor(label_rows, dtype=torch.long),
+        aurora_states=torch.tensor(state_rows, dtype=torch.float32),
+        regulators=torch.tensor(regulator_rows, dtype=torch.float32),
+        state_keys=state_keys,
+        split="train",
+        context_length=context_length,
+        truncated_examples=truncated_count,
+    )
+
+
 def is_stateful_microstep(micro_step: int, state_mix_ratio: float) -> bool:
     if micro_step < 0:
         raise ValueError("micro_step must be non-negative.")
@@ -1116,6 +1275,43 @@ def is_stateful_microstep(micro_step: int, state_mix_ratio: float) -> bool:
     return ((micro_step + 1) * numerator) // _MIX_RATIO_SCALE > (
         micro_step * numerator
     ) // _MIX_RATIO_SCALE
+
+
+def select_microstep_source(
+    micro_step: int,
+    state_mix_ratio: float,
+    distill_mix_ratio: float = 0.0,
+) -> Literal["general", "stateful", "synthetic"]:
+    if micro_step < 0:
+        raise ValueError("micro_step must be non-negative.")
+    if distill_mix_ratio <= 0.0:
+        return (
+            "stateful"
+            if is_stateful_microstep(micro_step, state_mix_ratio)
+            else "general"
+        )
+    state_num = max(
+        1,
+        min(_MIX_RATIO_SCALE, int(round(state_mix_ratio * _MIX_RATIO_SCALE))),
+    )
+    distill_num = max(
+        1,
+        min(
+            _MIX_RATIO_SCALE - state_num,
+            int(round(distill_mix_ratio * _MIX_RATIO_SCALE)),
+        ),
+    )
+    combined_num = state_num + distill_num
+    is_conditioned = ((micro_step + 1) * combined_num) // _MIX_RATIO_SCALE > (
+        micro_step * combined_num
+    ) // _MIX_RATIO_SCALE
+    if not is_conditioned:
+        return "general"
+    conditioned_index = (micro_step * combined_num) // _MIX_RATIO_SCALE
+    is_genuine = ((conditioned_index + 1) * state_num) // combined_num > (
+        conditioned_index * state_num
+    ) // combined_num
+    return "stateful" if is_genuine else "synthetic"
 
 
 def build_shuffled_state_indices(
@@ -1650,6 +1846,7 @@ def _contract_payload(
     initialization: Mapping[str, Any],
     stateful_train_stats: StatefulDataStats | None = None,
     stateful_validation_stats: StatefulDataStats | None = None,
+    distill_train_stats: StatefulDataStats | None = None,
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "trainer_format_version": TRAINER_FORMAT_VERSION,
@@ -1667,6 +1864,10 @@ def _contract_payload(
         payload["stateful_data"] = {
             "train": asdict(stateful_train_stats),
             "validation": asdict(stateful_validation_stats),
+        }
+    if distill_train_stats is not None:
+        payload["synthetic_rollouts_data"] = {
+            "train": asdict(distill_train_stats),
         }
     return payload
 
@@ -1692,6 +1893,7 @@ def save_checkpoint(
     scaler: Any,
     sampler: DeterministicBatchSampler,
     stateful_sampler: DeterministicBatchSampler | None = None,
+    distill_sampler: DeterministicBatchSampler | None = None,
     contract: Mapping[str, Any],
     last_metrics: Mapping[str, Any],
 ) -> Path:
@@ -1709,6 +1911,8 @@ def save_checkpoint(
     }
     if stateful_sampler is not None:
         payload["stateful_sampler_state"] = stateful_sampler.state_dict()
+    if distill_sampler is not None:
+        payload["distill_sampler_state"] = distill_sampler.state_dict()
     _atomic_torch_save(checkpoint_path, payload)
     latest: dict[str, Any] = {
         "checkpoint": checkpoint_path.name,
@@ -1780,9 +1984,9 @@ def _contracts_compatible_for_init(
     target_dict = asdict(target_contracts)
     if dict(source_contracts) == target_dict:
         return True
-    if (
-        target_contracts.training_mode == STATE_CONDITIONED_MIX_MODE
-        and source_contracts.get("training_mode") == TRAINING_MODE
+    if target_contracts.training_mode == STATE_CONDITIONED_MIX_MODE and (
+        source_contracts.get("training_mode")
+        in {TRAINING_MODE, STATE_CONDITIONED_MIX_MODE}
     ):
         shared_keys = (
             "tokenizer_fingerprint",
@@ -1791,7 +1995,16 @@ def _contracts_compatible_for_init(
             "state_schema_version",
             "state_schema_fingerprint",
         )
-        return all(source_contracts.get(key) == target_dict[key] for key in shared_keys)
+        if not all(
+            source_contracts.get(key) == target_dict[key] for key in shared_keys
+        ):
+            return False
+        if source_contracts.get("training_mode") == STATE_CONDITIONED_MIX_MODE:
+            return (
+                source_contracts.get("stateful_turns_sha256")
+                == target_contracts.stateful_turns_sha256
+            )
+        return True
     return False
 
 
@@ -1860,6 +2073,7 @@ def load_checkpoint(
     scaler: Any,
     sampler: DeterministicBatchSampler,
     stateful_sampler: DeterministicBatchSampler | None = None,
+    distill_sampler: DeterministicBatchSampler | None = None,
     expected_contract: Mapping[str, Any],
     device: torch.device,
 ) -> tuple[int, dict[str, Any]]:
@@ -1893,6 +2107,11 @@ def load_checkpoint(
             if not isinstance(stateful_state, Mapping):
                 raise ContractError("Checkpoint stateful_sampler_state is missing.")
             stateful_sampler.load_state_dict(stateful_state)
+        if distill_sampler is not None:
+            distill_state = checkpoint.get("distill_sampler_state")
+            if not isinstance(distill_state, Mapping):
+                raise ContractError("Checkpoint distill_sampler_state is missing.")
+            distill_sampler.load_state_dict(distill_state)
         _restore_rng_state(checkpoint["rng_state"])
     except (KeyError, RuntimeError, ValueError, TypeError) as exc:
         raise ContractError("Checkpoint training state is incomplete.") from exc
@@ -2023,6 +2242,7 @@ def run_training(
         training_mode=settings.training_mode,
         readiness_report_path=readiness_report_path,
         dense_ablation_receipt_path=dense_ablation_receipt_path,
+        distill_mix_ratio=settings.distill_mix_ratio,
     )
     documents_path = dataset_dir / DOCUMENTS_FILENAME
     print("Packing deterministic train split...")
@@ -2049,6 +2269,7 @@ def run_training(
 
     stateful_train_data: StatefulTurnDataset | None = None
     stateful_validation_data: StatefulTurnDataset | None = None
+    distill_train_data: StatefulTurnDataset | None = None
     if settings.training_mode == STATE_CONDITIONED_MIX_MODE:
         stateful_path = dataset_dir / STATEFUL_TURNS_FILENAME
         print("Building calibrated stateful train split...")
@@ -2067,6 +2288,15 @@ def run_training(
             context_length=model_config.context_length,
             activation_ceiling=ACTIVATION_CEILING,
         )
+        if settings.distill_mix_ratio > 0.0:
+            synthetic_path = dataset_dir / SYNTHETIC_ROLLOUTS_FILENAME
+            print("Building calibrated synthetic teacher rollout train split...")
+            distill_train_data = build_synthetic_rollout_dataset(
+                synthetic_path,
+                tokenizer,
+                context_length=model_config.context_length,
+                activation_ceiling=ACTIVATION_CEILING,
+            )
 
     run_dir = Path(run_dir)
     initial_model_state: Mapping[str, torch.Tensor] | None = None
@@ -2106,6 +2336,9 @@ def run_training(
             if stateful_validation_data is not None
             else None
         ),
+        distill_train_stats=(
+            distill_train_data.stats if distill_train_data is not None else None
+        ),
     )
     _prepare_run_directory(run_dir, contract=contract, resume=resume)
 
@@ -2140,6 +2373,13 @@ def run_training(
             min(settings.batch_size, len(stateful_train_data)),
             settings.seed + 2,
         )
+    distill_sampler: DeterministicBatchSampler | None = None
+    if distill_train_data is not None:
+        distill_sampler = DeterministicBatchSampler(
+            len(distill_train_data),
+            min(settings.batch_size, len(distill_train_data)),
+            settings.seed + 3,
+        )
 
     completed_steps = 0
     last_metrics: dict[str, Any] = {}
@@ -2152,6 +2392,7 @@ def run_training(
             scaler=scaler,
             sampler=sampler,
             stateful_sampler=stateful_sampler,
+            distill_sampler=distill_sampler,
             expected_contract=contract,
             device=device,
         )
@@ -2222,17 +2463,22 @@ def run_training(
         )
         tokens_processed = 0
         stateful_microbatches = 0
+        distill_microbatches = 0
         step_started = time.perf_counter()
         for micro_index in range(settings.gradient_accumulation):
             micro_step = step_index * settings.gradient_accumulation + micro_index
-            use_stateful = (
-                stateful_train_data is not None
-                and stateful_sampler is not None
-                and is_stateful_microstep(micro_step, settings.state_mix_ratio)
+            batch_source = (
+                select_microstep_source(
+                    micro_step,
+                    settings.state_mix_ratio,
+                    settings.distill_mix_ratio,
+                )
+                if stateful_train_data is not None and stateful_sampler is not None
+                else "general"
             )
             batch_states: torch.Tensor | None = None
             batch_regs: torch.Tensor | None = None
-            if use_stateful:
+            if batch_source == "stateful":
                 assert stateful_train_data is not None
                 assert stateful_sampler is not None
                 stateful_indices = stateful_sampler.next_indices()
@@ -2242,6 +2488,16 @@ def run_training(
                     device,
                 )
                 stateful_microbatches += 1
+            elif batch_source == "synthetic":
+                assert distill_train_data is not None
+                assert distill_sampler is not None
+                distill_indices = distill_sampler.next_indices()
+                inputs, labels, batch_states, batch_regs = _stack_stateful_batch(
+                    distill_train_data,
+                    distill_indices,
+                    device,
+                )
+                distill_microbatches += 1
             else:
                 indices = sampler.next_indices()
                 inputs, labels = _stack_batch(train_data, indices, device)
@@ -2315,6 +2571,9 @@ def run_training(
         if stateful_sampler is not None:
             last_metrics["stateful_sampler_epoch"] = stateful_sampler.epoch
             last_metrics["stateful_microbatches"] = stateful_microbatches
+        if distill_sampler is not None:
+            last_metrics["distill_sampler_epoch"] = distill_sampler.epoch
+            last_metrics["distill_microbatches"] = distill_microbatches
 
         should_report_progress = (
             completed_steps == progress_origin + 1
@@ -2412,6 +2671,7 @@ def run_training(
                 scaler=scaler,
                 sampler=sampler,
                 stateful_sampler=stateful_sampler,
+                distill_sampler=distill_sampler,
                 contract=contract,
                 last_metrics=last_metrics,
             )
@@ -2431,6 +2691,8 @@ def run_training(
     if stateful_train_data is not None and stateful_validation_data is not None:
         result["stateful_train_stats"] = asdict(stateful_train_data.stats)
         result["stateful_validation_stats"] = asdict(stateful_validation_data.stats)
+    if distill_train_data is not None:
+        result["synthetic_rollouts_train_stats"] = asdict(distill_train_data.stats)
     if initial_val_log_ppl is not None:
         result["initial_val_log_ppl"] = initial_val_log_ppl
     return result
@@ -2463,6 +2725,15 @@ def _build_parser() -> argparse.ArgumentParser:
         help=(
             "Fraction of micro-batches drawn from stateful_turns.jsonl in "
             "state_conditioned_mix mode (default 0.20)."
+        ),
+    )
+    parser.add_argument(
+        "--distill-mix-ratio",
+        type=float,
+        default=0.0,
+        help=(
+            "Fraction of training micro-batches drawn from calibrated "
+            "synthetic_rollouts.jsonl in state_conditioned_mix mode (default 0.0)."
         ),
     )
     parser.add_argument(
@@ -2610,6 +2881,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         max_validation_documents=args.max_validation_documents,
         training_mode=args.training_mode,
         state_mix_ratio=state_mix_ratio,
+        distill_mix_ratio=args.distill_mix_ratio,
     )
     result = run_training(
         model_config=model_config,

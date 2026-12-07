@@ -13,6 +13,11 @@ from auroralm.config import (
     REGULATOR_NAMES,
     AuroraLMConfig,
 )
+from auroralm.dataset import (
+    SYNTHETIC_ALIGNMENT_QUALITY,
+    SYNTHETIC_ROLLOUT_SOURCE,
+    SYNTHETIC_ROLLOUTS_FILENAME,
+)
 from auroralm.NN import AuroraLM
 from auroralm.readiness_gate import (
     AUDIT_FORMAT_VERSION,
@@ -43,6 +48,7 @@ from auroralm.train import (
     learning_rate_for_step,
     load_training_contracts,
     run_training,
+    select_microstep_source,
 )
 
 
@@ -1147,6 +1153,121 @@ class TestTrainingPipeline(unittest.TestCase):
                 .item()
             )
             self.assertGreater(routing_head_delta, 0.0)
+
+    def test_distill_mix_ratio_schedules_synthetic_rollouts_and_resumes_cleanly(
+        self,
+    ) -> None:
+        sources = [select_microstep_source(step, 0.20, 0.20) for step in range(20)]
+        self.assertEqual(sources.count("general"), 12)
+        self.assertEqual(sources.count("stateful"), 4)
+        self.assertEqual(sources.count("synthetic"), 4)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (
+                dataset_dir,
+                tokenizer_dir,
+                conditioned_config,
+                report_path,
+            ) = _write_state_conditioned_fixture(root)
+
+            # Without synthetic_rollouts.jsonl in manifest, distill_mix_ratio > 0 fails closed.
+            distill_settings = replace(
+                _tiny_settings(
+                    max_steps=6,
+                    training_mode=STATE_CONDITIONED_MIX_MODE,
+                    state_mix_ratio=0.25,
+                ),
+                distill_mix_ratio=0.25,
+            )
+            with self.assertRaisesRegex(ContractError, "synthetic_rollouts.jsonl"):
+                run_training(
+                    model_config=conditioned_config,
+                    dataset_dir=dataset_dir,
+                    tokenizer_dir=tokenizer_dir,
+                    run_dir=root / "missing_rollouts",
+                    settings=distill_settings,
+                    device=torch.device("cpu"),
+                    eval_every=3,
+                    eval_batches=2,
+                    checkpoint_every=3,
+                    readiness_report_path=report_path,
+                )
+
+            # Add calibrated synthetic teacher rollouts and update manifest.json.
+            synth_rows = []
+            for idx in range(2):
+                base_row = _state_conditioned_row(
+                    split="train",
+                    session_id=f"synth-train-{idx}",
+                    turn=1,
+                    timestamp=f"2026-12-06T00:00:0{idx + 1}+00:00",
+                    variant=idx,
+                )
+                base_row["source"] = SYNTHETIC_ROLLOUT_SOURCE
+                base_row["alignment_quality"] = SYNTHETIC_ALIGNMENT_QUALITY
+                base_row["aurora_state"]["source"] = SYNTHETIC_ROLLOUT_SOURCE
+                synth_rows.append(base_row)
+            synth_path = dataset_dir / SYNTHETIC_ROLLOUTS_FILENAME
+            synth_path.write_text(
+                "".join(json.dumps(row, sort_keys=True) + "\n" for row in synth_rows),
+                encoding="utf-8",
+            )
+            manifest = json.loads(
+                (dataset_dir / "manifest.json").read_text(encoding="utf-8")
+            )
+            manifest["outputs"][SYNTHETIC_ROLLOUTS_FILENAME] = _descriptor(synth_path)
+            _write_json(dataset_dir / "manifest.json", manifest)
+
+            full_dir = root / "distill_full"
+            full_result = run_training(
+                model_config=conditioned_config,
+                dataset_dir=dataset_dir,
+                tokenizer_dir=tokenizer_dir,
+                run_dir=full_dir,
+                settings=distill_settings,
+                device=torch.device("cpu"),
+                eval_every=2,
+                eval_batches=2,
+                checkpoint_every=2,
+                readiness_report_path=report_path,
+            )
+            self.assertEqual(full_result["completed_steps"], 6)
+            self.assertIsNotNone(full_result["contracts"]["synthetic_rollouts_sha256"])
+            self.assertIn("synthetic_rollouts_train_stats", full_result)
+
+            # Verify --resume latest restores distill_sampler_state identically.
+            resumed_dir = root / "distill_resumed"
+            run_training(
+                model_config=conditioned_config,
+                dataset_dir=dataset_dir,
+                tokenizer_dir=tokenizer_dir,
+                run_dir=resumed_dir,
+                settings=distill_settings,
+                device=torch.device("cpu"),
+                eval_every=2,
+                eval_batches=2,
+                checkpoint_every=2,
+                stop_after_step=4,
+                readiness_report_path=report_path,
+            )
+            resumed_result = run_training(
+                model_config=conditioned_config,
+                dataset_dir=dataset_dir,
+                tokenizer_dir=tokenizer_dir,
+                run_dir=resumed_dir,
+                settings=distill_settings,
+                device=torch.device("cpu"),
+                eval_every=2,
+                eval_batches=2,
+                checkpoint_every=2,
+                resume="latest",
+                readiness_report_path=report_path,
+            )
+            self.assertEqual(
+                full_result["last_metrics"]["val_log_ppl"],
+                resumed_result["last_metrics"]["val_log_ppl"],
+            )
 
 
 def _state_conditioned_row(

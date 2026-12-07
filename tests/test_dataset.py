@@ -3,8 +3,17 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from auroralm.config import REGULATOR_NAMES
-from auroralm.dataset import DatasetError, prepare_dataset, write_dataset
+from auroralm import dataset as dataset_module
+from auroralm.config import ACTIVATION_CEILING, REGULATOR_NAMES
+from auroralm.dataset import (
+    SYNTHETIC_ALIGNMENT_QUALITY,
+    SYNTHETIC_ROLLOUT_SOURCE,
+    SYNTHETIC_ROLLOUTS_FILENAME,
+    DatasetError,
+    prepare_dataset,
+    write_dataset,
+)
+from auroralm.readiness_gate import evaluate_state_material_gate
 from auroralm.state_schema import (
     EMOTION_COUNT,
     SCHEMA_FINGERPRINT,
@@ -231,6 +240,105 @@ class TestDatasetBuilder(unittest.TestCase):
 
             with self.assertRaisesRegex(DatasetError, "no regulator mapping"):
                 fixture.prepare()
+
+    def test_synthetic_teacher_rollouts_stay_isolated_and_cannot_spoof_gate_2(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            rollouts_path = root / "teacher_rollouts.jsonl"
+            values = [0.0] * EMOTION_COUNT
+            values[0] = 0.35
+            values[18] = ACTIVATION_CEILING
+            rollout_row = {
+                "source": SYNTHETIC_ROLLOUT_SOURCE,
+                "alignment_quality": SYNTHETIC_ALIGNMENT_QUALITY,
+                "rollout_group": "soup-batch-01",
+                "turn": 1,
+                "timestamp": "2026-12-06T12:00:00+00:00",
+                "input_text": "Summarise bounded curiosity in Aurora's column.",
+                "output_text": "Curiosity values novel opportunities without altering comparator inference.",
+                "expressed": True,
+                "teacher_model": "soup-9b-teacher-v1",
+                "aurora_state": {
+                    "schema_version": SCHEMA_VERSION,
+                    "schema_fingerprint": SCHEMA_FINGERPRINT,
+                    "captured_at": "2026-12-06T12:00:00+00:00",
+                    "source": SYNTHETIC_ROLLOUT_SOURCE,
+                    "values": values,
+                },
+                "cognitive_regulators": valid_regulators(),
+            }
+            rollouts_path.write_text(
+                json.dumps(rollout_row) + "\n",
+                encoding="utf-8",
+            )
+
+            out_dir = root / "built"
+            rc = dataset_module.main(
+                [
+                    "build",
+                    "--synthetic-rollouts",
+                    str(rollouts_path),
+                    "--output",
+                    str(out_dir),
+                ]
+            )
+            self.assertEqual(rc, 0)
+
+            manifest = json.loads(
+                (out_dir / "manifest.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(manifest["summary"]["stateful_turns"]["total"], 0)
+            self.assertEqual(manifest["summary"]["synthetic_rollouts"]["total"], 1)
+            self.assertIn(SYNTHETIC_ROLLOUTS_FILENAME, manifest["outputs"])
+            self.assertEqual((out_dir / "stateful_turns.jsonl").read_bytes(), b"")
+            self.assertEqual((out_dir / "tokenizer_corpus.txt").read_bytes(), b"")
+
+            written = json.loads(
+                (out_dir / SYNTHETIC_ROLLOUTS_FILENAME).read_text(encoding="utf-8")
+            )
+            self.assertEqual(written["source"], SYNTHETIC_ROLLOUT_SOURCE)
+            self.assertEqual(
+                written["aurora_state"]["source"],
+                SYNTHETIC_ROLLOUT_SOURCE,
+            )
+            self.assertEqual(
+                written["alignment_quality"],
+                SYNTHETIC_ALIGNMENT_QUALITY,
+            )
+
+            # Gate 2 stays BLOCKED when only synthetic rollouts exist.
+            gate_2 = evaluate_state_material_gate(dataset_dir=out_dir)
+            self.assertEqual(gate_2["status"], "BLOCKED")
+
+            # Spoofing STATE_SOURCE, exceeding ACTIVATION_CEILING, or bad regulators fail closed.
+            spoofed = dict(
+                rollout_row,
+                aurora_state={**rollout_row["aurora_state"], "source": STATE_SOURCE},
+            )
+            rollouts_path.write_text(json.dumps(spoofed) + "\n", encoding="utf-8")
+            with self.assertRaisesRegex(DatasetError, "aurora_state.source"):
+                prepare_dataset(synthetic_rollout_paths=[rollouts_path])
+
+            above_ceiling = dict(
+                rollout_row,
+                aurora_state={
+                    **rollout_row["aurora_state"],
+                    "values": [ACTIVATION_CEILING + 1e-4] + [0.0] * (EMOTION_COUNT - 1),
+                },
+            )
+            rollouts_path.write_text(json.dumps(above_ceiling) + "\n", encoding="utf-8")
+            with self.assertRaisesRegex(DatasetError, "calibration ceiling"):
+                prepare_dataset(synthetic_rollout_paths=[rollouts_path])
+
+            bad_regs = dict(
+                rollout_row,
+                cognitive_regulators={**valid_regulators(), "arousal": -0.1},
+            )
+            rollouts_path.write_text(json.dumps(bad_regs) + "\n", encoding="utf-8")
+            with self.assertRaisesRegex(DatasetError, "regulator 'arousal'"):
+                prepare_dataset(synthetic_rollout_paths=[rollouts_path])
 
 
 if __name__ == "__main__":
