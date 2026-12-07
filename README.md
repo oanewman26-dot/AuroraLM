@@ -243,8 +243,8 @@ automated agents are in [AGENTS.md](AGENTS.md).
 | `src/auroralm/moe_router.py` | Bounded-state token router and routing losses |
 | `src/auroralm/experts.py` | Sparse SwiGLU dispatch, capacity handling and telemetry |
 | `src/auroralm/rotary_position_embedding.py` | RoPE and grouped-query attention |
-| `src/auroralm/RSMnorm.py` | RMSNorm implementation |
-| `src/auroralm/feetforward.py` | SwiGLU feed-forward layer |
+| `src/auroralm/rms_norm.py` | RMSNorm implementation |
+| `src/auroralm/feedforward.py` | SwiGLU feed-forward layer |
 | `src/auroralm/tokenizer.py` | Byte-level BPE training, loading and encoding CLI |
 | `src/auroralm/dataset.py` | Deterministic, privacy-conscious dataset preparation |
 | `src/auroralm/smollm_sampler.py` | Deterministic sampler for bounded public-corpus slices |

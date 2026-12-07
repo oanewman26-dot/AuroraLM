@@ -16,7 +16,7 @@ from typing import Any
 import torch
 import torch.nn as nn
 
-from auroralm.feetforward import SwiGLU
+from auroralm.feedforward import SwiGLU
 from auroralm.moe_router import MoERouter, RouterOutput
 
 

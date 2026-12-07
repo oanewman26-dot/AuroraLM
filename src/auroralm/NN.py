@@ -7,7 +7,7 @@ import torch.nn as nn
 
 from auroralm.config import AuroraLMConfig
 from auroralm.experts import SparseMoEOutput
-from auroralm.RSMnorm import RMSNorm
+from auroralm.rms_norm import RMSNorm
 from auroralm.state_encoder import StateEncoder
 from auroralm.transformer_block import TransformerBlock
 
