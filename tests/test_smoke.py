@@ -62,9 +62,9 @@ def test_imports():
     # Importing each module is the test.
     from auroralm import (  # noqa: F401
         NN,
-        RSMnorm,
         config,
-        feetforward,
+        feedforward,
+        rms_norm,
         rotary_position_embedding,
         state_encoder,
         transformer_block,

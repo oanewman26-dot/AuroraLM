@@ -3,9 +3,9 @@ import math
 import torch.nn as nn
 
 from auroralm.experts import SparseMoE
-from auroralm.feetforward import SwiGLU
+from auroralm.feedforward import SwiGLU
+from auroralm.rms_norm import RMSNorm
 from auroralm.rotary_position_embedding import GroupedQueryAttention
-from auroralm.RSMnorm import RMSNorm
 
 
 class StateConditioner(nn.Module):

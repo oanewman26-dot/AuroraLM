@@ -4,7 +4,7 @@ from types import SimpleNamespace
 import torch
 
 from auroralm.experts import ExpertPool, SparseMoE
-from auroralm.feetforward import SwiGLU
+from auroralm.feedforward import SwiGLU
 
 
 def tiny_moe_config(**overrides):

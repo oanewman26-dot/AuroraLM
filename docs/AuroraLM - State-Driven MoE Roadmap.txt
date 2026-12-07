@@ -15,8 +15,8 @@ world model remain the mind around the voice.
 ```text
 aurora_lm/
 |
-|-- RSMnorm.py                          done
-|-- feetforward.py                      done
+|-- rms_norm.py                         done
+|-- feedforward.py                      done
 |-- rotary_position_embedding.py        done (RoPE fix smoke-tested)
 |-- transformer_block.py                done
 |-- NN.py                               done
