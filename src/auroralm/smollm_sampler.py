@@ -24,7 +24,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from auroralm.dataset import clean_text, text_fingerprint
+from auroralm.dataset import clean_code_text, clean_text, text_fingerprint
 
 DATASET_ID = "HuggingFaceTB/smollm-corpus"
 DATASET_API = f"https://huggingface.co/api/datasets/{DATASET_ID}"
@@ -132,7 +132,15 @@ def _row_text_and_tokens(
     if not isinstance(row, Mapping):
         raise SamplerError(f"{spec.config} returned a row without an object payload")
 
-    text = clean_text(row.get("text"))
+    if spec.config == "python-edu":
+        if "text" not in row or row.get("text") is None:
+            raise SamplerError(
+                "python-edu row omitted inline text; hydrate Software Heritage "
+                "blobs before sampling"
+            )
+        text = clean_code_text(row.get("text"))
+    else:
+        text = clean_text(row.get("text"))
     if not text:
         return None
 
@@ -143,10 +151,12 @@ def _row_text_and_tokens(
             raise SamplerError("FineWeb-Edu row omitted metadata")
         score = metadata.get("int_score")
         if spec.minimum_score is not None:
+            if not isinstance(score, (int, float, str)) or isinstance(score, bool):
+                raise SamplerError("FineWeb-Edu row has invalid int_score")
             try:
-                if int(score) < spec.minimum_score:  # type: ignore[arg-type]  # None is rejected by the except below
+                if int(score) < spec.minimum_score:
                     return None
-            except (TypeError, ValueError) as exc:
+            except ValueError as exc:
                 raise SamplerError("FineWeb-Edu row has invalid int_score") from exc
         if metadata.get("language") not in (None, "en"):
             return None
@@ -163,12 +173,38 @@ def _row_text_and_tokens(
             "format": row.get("format"),
             "seed_data": row.get("seed_data"),
         }
+    elif spec.config == "python-edu":
+        py_meta = row.get("metadata")
+        py_meta_map = py_meta if isinstance(py_meta, Mapping) else {}
+        py_score = row.get("int_score", py_meta_map.get("int_score"))
+        if spec.minimum_score is not None:
+            if not isinstance(py_score, (int, float, str)) or isinstance(
+                py_score, bool
+            ):
+                raise SamplerError("python-edu row has invalid int_score")
+            try:
+                if int(py_score) < spec.minimum_score:
+                    return None
+            except ValueError as exc:
+                raise SamplerError("python-edu row has invalid int_score") from exc
+        raw_tokens = (
+            row.get("token_count")
+            if row.get("token_count") is not None
+            else row.get("token_length", py_meta_map.get("token_count"))
+        )
+        safe_metadata = {
+            "blob_id": row.get("blob_id"),
+            "int_score": py_score,
+            "repo_name": row.get("repo_name"),
+        }
     else:
         raise SamplerError(f"Unsupported SmolLM config {spec.config!r}")
 
+    if not isinstance(raw_tokens, (int, float, str)) or isinstance(raw_tokens, bool):
+        raise SamplerError(f"{spec.config} row has no valid token count")
     try:
-        token_count = int(raw_tokens)  # type: ignore[arg-type]  # None is rejected by the except below
-    except (TypeError, ValueError) as exc:
+        token_count = int(raw_tokens)
+    except ValueError as exc:
         raise SamplerError(f"{spec.config} row has no valid token count") from exc
     if token_count < 1:
         return None
@@ -223,7 +259,11 @@ def sample_source(
                 filtered_rows += 1
                 continue
             text, token_count, metadata = result
-            dedup_sha = text_fingerprint(text)
+            dedup_sha = (
+                _sha256_bytes(text.casefold().encode("utf-8"))
+                if spec.config == "python-edu"
+                else text_fingerprint(text)
+            )
             if dedup_sha in seen_text:
                 duplicate_rows += 1
                 continue
@@ -308,7 +348,15 @@ def write_samples(
 
     source_manifests = []
     for sample, path in zip(samples, output_paths):
-        text_payload = ("\n\n".join(sample["texts"]) + "\n").encode("utf-8")
+        if path.suffix == ".jsonl":
+            text_payload = (
+                "".join(
+                    json.dumps({"text": item}, ensure_ascii=False) + "\n"
+                    for item in sample["texts"]
+                )
+            ).encode("utf-8")
+        else:
+            text_payload = ("\n\n".join(sample["texts"]) + "\n").encode("utf-8")
         _atomic_write(path, text_payload)
         source_manifests.append(
             {key: value for key, value in sample.items() if key != "texts"}
@@ -351,6 +399,59 @@ def write_samples(
     return manifest
 
 
+def build_local_jsonl_fetcher(
+    paths_by_config: Mapping[str, Path],
+) -> Callable[[str, int, int], dict[str, Any]]:
+    """Build a deterministic in-memory page fetcher from local UTF-8 JSONL files."""
+    rows_by_config: dict[str, list[dict[str, Any]]] = {}
+    for config, path in paths_by_config.items():
+        if not Path(path).is_file():
+            raise SamplerError(f"Local JSONL shard not found for {config}: {path}")
+        parsed_rows: list[dict[str, Any]] = []
+        with Path(path).open("r", encoding="utf-8") as handle:
+            for line_number, line in enumerate(handle, start=1):
+                if not line.strip():
+                    continue
+                try:
+                    value = json.loads(line)
+                except json.JSONDecodeError as exc:
+                    raise SamplerError(
+                        f"Invalid JSON in {path.name}:{line_number}"
+                    ) from exc
+                if not isinstance(value, dict):
+                    raise SamplerError(
+                        f"Non-object JSON row in {path.name}:{line_number}"
+                    )
+                parsed_rows.append(value)
+        if not parsed_rows:
+            raise SamplerError(f"Local JSONL shard is empty for {config}: {path}")
+        rows_by_config[config] = parsed_rows
+
+    def _fetch(config: str, offset: int, length: int) -> dict[str, Any]:
+        if config not in rows_by_config:
+            return fetch_rows(config, offset, length)
+        rows = rows_by_config[config]
+        wrappers = [
+            {"row_idx": index, "row": rows[index]}
+            for index in range(offset, min(offset + length, len(rows)))
+        ]
+        return {"rows": wrappers, "num_rows_total": len(rows)}
+
+    return _fetch
+
+
+def _parse_local_jsonl_specs(entries: Sequence[str]) -> dict[str, Path]:
+    mapping: dict[str, Path] = {}
+    for entry in entries:
+        config, separator, raw_path = entry.partition("=")
+        config = config.strip()
+        raw_path = raw_path.strip()
+        if not separator or not config or not raw_path:
+            raise SamplerError(f"Expected --local-jsonl CONFIG=PATH, got {entry!r}")
+        mapping[config] = Path(raw_path)
+    return mapping
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output-dir", type=Path, required=True)
@@ -365,13 +466,33 @@ def _build_parser() -> argparse.ArgumentParser:
         type=int,
         default=DEFAULT_COSMOPEDIA_TOKENS,
     )
+    parser.add_argument(
+        "--python-edu-tokens",
+        type=int,
+        default=0,
+        help="Optional python-edu token budget (writes python_edu.jsonl when > 0).",
+    )
     parser.add_argument("--fineweb-min-score", type=int, default=3)
+    parser.add_argument("--python-edu-min-score", type=int, default=4)
     parser.add_argument("--page-size", type=int, default=DEFAULT_PAGE_SIZE)
     parser.add_argument(
         "--request-delay",
         type=float,
         default=2.0,
         help="Seconds between datasets-server page requests.",
+    )
+    parser.add_argument(
+        "--local-jsonl",
+        action="append",
+        default=[],
+        help=(
+            "Read a config from a pre-downloaded local JSONL file "
+            "(CONFIG=PATH); repeat per config."
+        ),
+    )
+    parser.add_argument(
+        "--offline-revision-sha",
+        help="Dataset revision SHA recorded when all configs use --local-jsonl.",
     )
     parser.add_argument("--expected-revision")
     parser.add_argument("--overwrite", action="store_true")
@@ -381,7 +502,46 @@ def _build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
     try:
-        revision = current_dataset_revision()
+        local_map = _parse_local_jsonl_specs(args.local_jsonl)
+        specs: list[SourceSpec] = []
+        if args.fineweb_tokens > 0:
+            specs.append(
+                SourceSpec(
+                    config="fineweb-edu-dedup",
+                    output_name="fineweb_edu_dedup.txt",
+                    token_budget=args.fineweb_tokens,
+                    minimum_score=args.fineweb_min_score,
+                )
+            )
+        if args.cosmopedia_tokens > 0:
+            specs.append(
+                SourceSpec(
+                    config="cosmopedia-v2",
+                    output_name="cosmopedia_v2.txt",
+                    token_budget=args.cosmopedia_tokens,
+                )
+            )
+        if args.python_edu_tokens > 0:
+            specs.append(
+                SourceSpec(
+                    config="python-edu",
+                    output_name="python_edu.jsonl",
+                    token_budget=args.python_edu_tokens,
+                    minimum_score=args.python_edu_min_score,
+                )
+            )
+        if not specs:
+            raise SamplerError("At least one positive token budget is required")
+
+        all_local = all(spec.config in local_map for spec in specs)
+        if all_local and args.offline_revision_sha:
+            revision: dict[str, Any] = {
+                "dataset_id": DATASET_ID,
+                "revision_sha": args.offline_revision_sha,
+                "last_modified": None,
+            }
+        else:
+            revision = current_dataset_revision()
         if (
             args.expected_revision
             and revision["revision_sha"] != args.expected_revision
@@ -391,25 +551,16 @@ def main(argv: Sequence[str] | None = None) -> int:
                 f"{args.expected_revision}, found {revision['revision_sha']}"
             )
 
-        specs = [
-            SourceSpec(
-                config="fineweb-edu-dedup",
-                output_name="fineweb_edu_dedup.txt",
-                token_budget=args.fineweb_tokens,
-                minimum_score=args.fineweb_min_score,
-            ),
-            SourceSpec(
-                config="cosmopedia-v2",
-                output_name="cosmopedia_v2.txt",
-                token_budget=args.cosmopedia_tokens,
-            ),
-        ]
+        fetcher: Callable[[str, int, int], Mapping[str, Any]] = (
+            build_local_jsonl_fetcher(local_map) if local_map else fetch_rows
+        )
         samples = [
             sample_source(
                 spec,
                 seed=args.seed,
                 page_size=args.page_size,
-                request_delay=args.request_delay,
+                fetcher=fetcher,
+                request_delay=0.0 if spec.config in local_map else args.request_delay,
             )
             for spec in specs
         ]

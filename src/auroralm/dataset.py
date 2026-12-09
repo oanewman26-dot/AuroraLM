@@ -62,6 +62,17 @@ def clean_text(value: Any) -> str:
     return re.sub(r"\s+", " ", normalised).strip()
 
 
+def clean_code_text(value: Any) -> str:
+    """Return stable NFKC code text preserving line breaks and leading indentation."""
+    if not isinstance(value, str):
+        return ""
+    normalised = (
+        unicodedata.normalize("NFKC", value).replace("\r\n", "\n").replace("\r", "\n")
+    )
+    lines = [line.rstrip() for line in normalised.split("\n")]
+    return "\n".join(lines).strip("\n")
+
+
 def _normalised_text_key(text: str) -> str:
     return clean_text(text).casefold()
 
@@ -195,13 +206,18 @@ class DocumentAccumulator:
         source: str,
         source_index: int,
         metadata: Mapping[str, Any] | None = None,
+        preserve_newlines: bool = False,
     ) -> None:
-        cleaned = clean_text(text)
-        if len(cleaned) < self.min_chars:
+        cleaned = clean_code_text(text) if preserve_newlines else clean_text(text)
+        if len(cleaned.strip()) < self.min_chars:
             self.skipped_short += 1
             return
 
-        dedup_key = text_fingerprint(cleaned)
+        dedup_key = (
+            _sha256_bytes(cleaned.casefold().encode("utf-8"))
+            if preserve_newlines
+            else text_fingerprint(cleaned)
+        )
         provenance = {
             "source": source,
             "source_index": source_index,
@@ -691,6 +707,44 @@ def extract_general_text(
     return sources
 
 
+def extract_code_jsonl(
+    paths: Iterable[Path],
+    documents: DocumentAccumulator,
+) -> list[dict[str, Any]]:
+    sources = []
+    for path in sorted(paths, key=lambda value: str(value)):
+        if not path.is_file():
+            raise DatasetError(f"Code JSONL file not found: {path}")
+        try:
+            lines = path.read_text(encoding="utf-8").splitlines()
+        except (OSError, UnicodeDecodeError) as exc:
+            raise DatasetError(f"Code JSONL is not valid UTF-8: {path.name}") from exc
+        sources.append(_source_descriptor(path, "code_jsonl"))
+        for line_number, line in enumerate(lines, start=1):
+            if not line.strip():
+                continue
+            try:
+                record = json.loads(line)
+            except json.JSONDecodeError as exc:
+                raise DatasetError(
+                    f"{path.name}:{line_number} is invalid JSON"
+                ) from exc
+            if not isinstance(record, Mapping) or not isinstance(
+                record.get("text"), str
+            ):
+                raise DatasetError(
+                    f"{path.name}:{line_number} must be a JSON object with string 'text'"
+                )
+            documents.add(
+                record["text"],
+                source="general.code",
+                source_index=line_number - 1,
+                metadata={"source_name": path.name},
+                preserve_newlines=True,
+            )
+    return sources
+
+
 def _split_counts(records: Iterable[Mapping[str, Any]]) -> dict[str, int]:
     counts = Counter(record.get("split", "unknown") for record in records)
     return dict(sorted(counts.items()))
@@ -756,6 +810,7 @@ def prepare_dataset(
     memories_path: Path | None = None,
     sessions_dir: Path | None = None,
     general_text_paths: Sequence[Path] = (),
+    code_jsonl_paths: Sequence[Path] = (),
     synthetic_rollout_paths: Sequence[Path] = (),
     seed: str = DEFAULT_SEED,
     validation_fraction: float = DEFAULT_VALIDATION_FRACTION,
@@ -767,6 +822,7 @@ def prepare_dataset(
         and memories_path is None
         and sessions_dir is None
         and not general_text_paths
+        and not code_jsonl_paths
         and not synthetic_rollout_paths
     ):
         raise DatasetError("At least one input source is required")
@@ -803,6 +859,7 @@ def prepare_dataset(
         extract_memories(memories_path, documents)
 
     sources.extend(extract_general_text(general_text_paths, documents))
+    sources.extend(extract_code_jsonl(code_jsonl_paths, documents))
     stateful_turns, session_sources = extract_stateful_sessions(
         sessions_dir,
         seed=seed,
@@ -975,6 +1032,16 @@ def _add_source_arguments(parser: argparse.ArgumentParser) -> None:
         help="UTF-8 general-corpus text file; repeat for multiple files.",
     )
     parser.add_argument(
+        "--code-jsonl",
+        type=Path,
+        action="append",
+        default=[],
+        help=(
+            "UTF-8 JSONL code corpus ({'text': ...}) preserving newlines and "
+            "indentation; repeat for multiple files."
+        ),
+    )
+    parser.add_argument(
         "--synthetic-rollouts",
         type=Path,
         action="append",
@@ -1019,6 +1086,7 @@ def _prepare_from_args(args: argparse.Namespace) -> dict[str, Any]:
         memories_path=args.memories,
         sessions_dir=args.sessions_dir,
         general_text_paths=args.general_text,
+        code_jsonl_paths=args.code_jsonl,
         synthetic_rollout_paths=args.synthetic_rollouts,
         seed=args.seed,
         validation_fraction=args.validation_fraction,
