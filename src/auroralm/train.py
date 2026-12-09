@@ -131,6 +131,7 @@ class TrainingSettings:
     training_mode: str = TRAINING_MODE
     state_mix_ratio: float = 0.0
     distill_mix_ratio: float = 0.0
+    state_conditioning_dropout: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -296,6 +297,10 @@ def validate_settings(settings: TrainingSettings) -> None:
         float(settings.distill_mix_ratio)
     ):
         raise ValueError("distill_mix_ratio must be a finite float.")
+    if isinstance(settings.state_conditioning_dropout, bool) or not math.isfinite(
+        float(settings.state_conditioning_dropout)
+    ):
+        raise ValueError("state_conditioning_dropout must be a finite float.")
     if settings.training_mode == TRAINING_MODE:
         if settings.state_mix_ratio != 0.0:
             raise ValueError(
@@ -304,6 +309,11 @@ def validate_settings(settings: TrainingSettings) -> None:
         if settings.distill_mix_ratio != 0.0:
             raise ValueError(
                 "distill_mix_ratio must be 0.0 when training_mode is "
+                "dense_neutral_state."
+            )
+        if settings.state_conditioning_dropout != 0.0:
+            raise ValueError(
+                "state_conditioning_dropout must be 0.0 when training_mode is "
                 "dense_neutral_state."
             )
     else:
@@ -319,6 +329,11 @@ def validate_settings(settings: TrainingSettings) -> None:
             )
         if settings.state_mix_ratio + settings.distill_mix_ratio > 1.0 + 1e-12:
             raise ValueError("state_mix_ratio + distill_mix_ratio cannot exceed 1.0.")
+        if not 0.0 <= settings.state_conditioning_dropout < 1.0:
+            raise ValueError(
+                "state_conditioning_dropout must be in [0.0, 1.0) when "
+                "training_mode is state_conditioned_mix."
+            )
 
 
 def resolve_device(requested: str) -> torch.device:
@@ -382,6 +397,7 @@ def validate_readiness_report(
     *,
     dataset_dir: Path,
     expected_stateful_turns_sha256: str,
+    allow_not_ready_gate1: bool = False,
 ) -> str:
     if readiness_report_path is None:
         raise ContractError(
@@ -409,10 +425,15 @@ def validate_readiness_report(
     ):
         raise ContractError("Readiness gate report is missing gate or decision blocks.")
 
-    if gate_1.get("gate") != "base_model_readiness" or gate_1.get("status") != "PASS":
-        raise ContractError(
-            f"Readiness Gate 1 is not PASS (status={gate_1.get('status')!r})."
-        )
+    allowed_gate_1_statuses = (
+        {"PASS", "NOT_READY"} if allow_not_ready_gate1 else {"PASS"}
+    )
+    gate_1_status = gate_1.get("status")
+    if (
+        gate_1.get("gate") != "base_model_readiness"
+        or gate_1_status not in allowed_gate_1_statuses
+    ):
+        raise ContractError(f"Readiness Gate 1 is not PASS (status={gate_1_status!r}).")
     if (
         gate_2.get("gate") != "state_material_readiness"
         or gate_2.get("status") != "PASS"
@@ -420,13 +441,18 @@ def validate_readiness_report(
         raise ContractError(
             f"Readiness Gate 2 is not PASS (status={gate_2.get('status')!r})."
         )
-    if (
-        decision.get("status") != "PASS"
-        or decision.get("state_conditioned_training_authorised") is not True
-        or decision.get("state_ablation_authorised") is not True
-    ):
+    if gate_1_status == "PASS":
+        if (
+            decision.get("status") != "PASS"
+            or decision.get("state_conditioned_training_authorised") is not True
+            or decision.get("state_ablation_authorised") is not True
+        ):
+            raise ContractError(
+                "Readiness gate decision does not authorise state-conditioned training."
+            )
+    elif decision.get("status") != "BLOCKED":
         raise ContractError(
-            "Readiness gate decision does not authorise state-conditioned training."
+            "Readiness gate decision block is inconsistent with Gate 1 NOT_READY."
         )
 
     stateful_turns_info = gate_2.get("stateful_turns")
@@ -613,6 +639,7 @@ def load_training_contracts(
     readiness_report_path: Path | None = None,
     dense_ablation_receipt_path: Path | None = None,
     distill_mix_ratio: float = 0.0,
+    allow_not_ready_gate1: bool = False,
 ) -> tuple[AuroraTokenizer, TrainingContracts]:
     validate_model_config(model_config)
     if training_mode not in SUPPORTED_TRAINING_MODES:
@@ -636,7 +663,7 @@ def load_training_contracts(
             raise ContractError(
                 "state_prior_scale > 0.0 requires state conditioning (state_size > 0)."
             )
-        if training_mode != STATE_CONDITIONED_MIX_MODE:
+        if training_mode != STATE_CONDITIONED_MIX_MODE or allow_not_ready_gate1:
             raise ContractError(
                 "state_prior_scale > 0.0 requires state_conditioned_mix mode, "
                 "a passing readiness report, and a verified dense ablation receipt."
@@ -644,6 +671,10 @@ def load_training_contracts(
     if training_mode == TRAINING_MODE and readiness_report_path is not None:
         raise ValueError(
             "readiness_report_path is supported only in state_conditioned_mix mode."
+        )
+    if training_mode == TRAINING_MODE and allow_not_ready_gate1:
+        raise ValueError(
+            "allow_not_ready_gate1 is supported only in state_conditioned_mix mode."
         )
     if training_mode == TRAINING_MODE and dense_ablation_receipt_path is not None:
         raise ValueError(
@@ -713,6 +744,7 @@ def load_training_contracts(
             readiness_report_path,
             dataset_dir=dataset_dir,
             expected_stateful_turns_sha256=stateful_turns_hash,
+            allow_not_ready_gate1=allow_not_ready_gate1,
         )
         activation_ceiling_contract = ACTIVATION_CEILING
 
@@ -1312,6 +1344,27 @@ def select_microstep_source(
         conditioned_index * state_num
     ) // combined_num
     return "stateful" if is_genuine else "synthetic"
+
+
+def should_drop_state_conditioning(
+    micro_step: int,
+    dropout_prob: float,
+    *,
+    seed: int,
+) -> bool:
+    if isinstance(micro_step, bool) or micro_step < 0:
+        raise ValueError("micro_step must be a non-negative integer.")
+    if (
+        isinstance(dropout_prob, bool)
+        or not math.isfinite(float(dropout_prob))
+        or not 0.0 <= float(dropout_prob) < 1.0
+    ):
+        raise ValueError("dropout_prob must be in [0.0, 1.0).")
+    if dropout_prob == 0.0:
+        return False
+    payload = f"state-conditioning-dropout\0{seed}\0{micro_step}".encode()
+    bucket = int.from_bytes(hashlib.sha256(payload).digest()[:8], "big")
+    return (bucket / float(2**64)) < float(dropout_prob)
 
 
 def build_shuffled_state_indices(
@@ -2216,6 +2269,8 @@ def run_training(
     stop_after_step: int | None = None,
     readiness_report_path: Path | None = None,
     dense_ablation_receipt_path: Path | None = None,
+    allow_not_ready_gate1: bool = False,
+    full_eval_on_checkpoint: bool = False,
 ) -> dict[str, Any]:
     validate_model_config(model_config)
     validate_settings(settings)
@@ -2243,6 +2298,7 @@ def run_training(
         readiness_report_path=readiness_report_path,
         dense_ablation_receipt_path=dense_ablation_receipt_path,
         distill_mix_ratio=settings.distill_mix_ratio,
+        allow_not_ready_gate1=allow_not_ready_gate1,
     )
     documents_path = dataset_dir / DOCUMENTS_FILENAME
     print("Packing deterministic train split...")
@@ -2464,6 +2520,7 @@ def run_training(
         tokens_processed = 0
         stateful_microbatches = 0
         distill_microbatches = 0
+        dropped_state_microbatches = 0
         step_started = time.perf_counter()
         for micro_index in range(settings.gradient_accumulation):
             micro_step = step_index * settings.gradient_accumulation + micro_index
@@ -2501,6 +2558,17 @@ def run_training(
             else:
                 indices = sampler.next_indices()
                 inputs, labels = _stack_batch(train_data, indices, device)
+
+            if batch_source in {"stateful", "synthetic"} and (
+                should_drop_state_conditioning(
+                    micro_step,
+                    settings.state_conditioning_dropout,
+                    seed=settings.seed,
+                )
+            ):
+                batch_states = None
+                batch_regs = None
+                dropped_state_microbatches += 1
 
             micro_tokens = int(inputs.numel())
             with _autocast_context(device, settings.amp):
@@ -2571,6 +2639,8 @@ def run_training(
         if stateful_sampler is not None:
             last_metrics["stateful_sampler_epoch"] = stateful_sampler.epoch
             last_metrics["stateful_microbatches"] = stateful_microbatches
+            if settings.state_conditioning_dropout > 0.0:
+                last_metrics["dropped_state_microbatches"] = dropped_state_microbatches
         if distill_sampler is not None:
             last_metrics["distill_sampler_epoch"] = distill_sampler.epoch
             last_metrics["distill_microbatches"] = distill_microbatches
@@ -2599,18 +2669,31 @@ def run_training(
                 flush=True,
             )
 
+        should_checkpoint = (
+            completed_steps % checkpoint_every == 0
+            or completed_steps == settings.max_steps
+            or completed_steps == stop_after_step
+        )
+        use_full_eval = full_eval_on_checkpoint and should_checkpoint
         should_evaluate = (
-            completed_steps == 1
+            use_full_eval
+            or completed_steps == 1
             or completed_steps % eval_every == 0
             or completed_steps == settings.max_steps
             or completed_steps == stop_after_step
         )
         if should_evaluate:
+            packed_eval_bs = min(settings.batch_size, len(validation_data))
+            packed_max_batches = (
+                math.ceil(len(validation_data) / packed_eval_bs)
+                if use_full_eval
+                else eval_batches
+            )
             validation_loss = evaluate(
                 model,
                 validation_data,
-                batch_size=min(settings.batch_size, len(validation_data)),
-                max_batches=eval_batches,
+                batch_size=packed_eval_bs,
+                max_batches=packed_max_batches,
                 device=device,
                 amp=settings.amp,
             )
@@ -2620,11 +2703,19 @@ def run_training(
             )
             ablation_suffix = ""
             if stateful_validation_data is not None:
+                stateful_eval_bs = min(
+                    settings.batch_size, len(stateful_validation_data)
+                )
+                stateful_max_batches = (
+                    math.ceil(len(stateful_validation_data) / stateful_eval_bs)
+                    if use_full_eval
+                    else eval_batches
+                )
                 val_log_ppl = evaluate_state_ablations(
                     model,
                     stateful_validation_data,
-                    batch_size=min(settings.batch_size, len(stateful_validation_data)),
-                    max_batches=eval_batches,
+                    batch_size=stateful_eval_bs,
+                    max_batches=stateful_max_batches,
                     device=device,
                     amp=settings.amp,
                     permutation_seed=ablation_seed,
@@ -2641,11 +2732,17 @@ def run_training(
                     if stateful_validation_data is not None
                     else validation_data
                 )
+                routing_eval_bs = min(settings.batch_size, len(routing_eval_data))
+                routing_max_batches = (
+                    math.ceil(len(routing_eval_data) / routing_eval_bs)
+                    if use_full_eval
+                    else eval_batches
+                )
                 last_metrics["val_routing"] = evaluate_moe_routing(
                     model,
                     routing_eval_data,
-                    batch_size=min(settings.batch_size, len(routing_eval_data)),
-                    max_batches=eval_batches,
+                    batch_size=routing_eval_bs,
+                    max_batches=routing_max_batches,
                     device=device,
                     amp=settings.amp,
                 )
@@ -2657,11 +2754,6 @@ def run_training(
                 f"lr={learning_rate:.3e}{ablation_suffix}"
             )
 
-        should_checkpoint = (
-            completed_steps % checkpoint_every == 0
-            or completed_steps == settings.max_steps
-            or completed_steps == stop_after_step
-        )
         if should_checkpoint:
             checkpoint_path = save_checkpoint(
                 run_dir=run_dir,
@@ -2737,11 +2829,29 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--state-conditioning-dropout",
+        type=float,
+        default=0.0,
+        help=(
+            "Probability of masking whole-example state and regulators to None "
+            "on stateful/synthetic micro-batches in state_conditioned_mix mode "
+            "(default 0.0)."
+        ),
+    )
+    parser.add_argument(
         "--readiness-report",
         type=Path,
         help=(
             "Passing two-gate readiness report JSON required by "
             "state_conditioned_mix mode."
+        ),
+    )
+    parser.add_argument(
+        "--allow-not-ready-gate1",
+        action="store_true",
+        help=(
+            "Explicit owner override allowing state_conditioned_mix when "
+            "Gate 1 completed semantic review as NOT_READY while Gate 2 is PASS."
         ),
     )
     parser.add_argument(
@@ -2795,6 +2905,14 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--eval-every", type=int, default=100)
     parser.add_argument("--eval-batches", type=int, default=20)
+    parser.add_argument(
+        "--full-eval-on-checkpoint",
+        action="store_true",
+        help=(
+            "Evaluate the entire general and stateful validation splits "
+            "whenever a checkpoint is saved."
+        ),
+    )
     parser.add_argument(
         "--checkpoint-every",
         type=int,
@@ -2882,6 +3000,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         training_mode=args.training_mode,
         state_mix_ratio=state_mix_ratio,
         distill_mix_ratio=args.distill_mix_ratio,
+        state_conditioning_dropout=args.state_conditioning_dropout,
     )
     result = run_training(
         model_config=model_config,
@@ -2899,6 +3018,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         stop_after_step=args.stop_after_step,
         readiness_report_path=args.readiness_report,
         dense_ablation_receipt_path=args.dense_ablation_receipt,
+        allow_not_ready_gate1=args.allow_not_ready_gate1,
+        full_eval_on_checkpoint=args.full_eval_on_checkpoint,
     )
     print(
         f"Training stopped cleanly at step {result['completed_steps']}. "

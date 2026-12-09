@@ -8,5 +8,8 @@ detail it links to.
 | [STATUS.md](STATUS.md) | Current public milestone and the dated verification record |
 | [PILOT_CONFIGURATION.md](PILOT_CONFIGURATION.md) | Settings of the dense PILOT model |
 | [EXPERIMENTAL_PLAN.md](EXPERIMENTAL_PLAN.md) | The four-condition experiment and the research boundaries |
+| [PILOT_ABLATION_PLAN.md](PILOT_ABLATION_PLAN.md) | Execution plan for the two-arm v4 state-conditioning pilot ablation |
+| [PILOT_ABLATION_REPORT.md](PILOT_ABLATION_REPORT.md) | Measured single-seed v4 pilot ablation results and [JSON metrics](benchmarks/pilot_ablation_results.json) |
+| [GPU_TRAINING_SCHEDULE.md](GPU_TRAINING_SCHEDULE.md) | Four-stage CUDA training schedule, hardware requirements, and direct-comparison v4 ablation commands |
 | [AuroraLM - State-Driven MoE Roadmap.txt](<AuroraLM - State-Driven MoE Roadmap.txt>) | Longer research roadmap |
 | [Dev notes.txt](<Dev notes.txt>) | Historical development session log (2026-07-24) |

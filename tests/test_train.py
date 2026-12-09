@@ -49,6 +49,8 @@ from auroralm.train import (
     load_training_contracts,
     run_training,
     select_microstep_source,
+    should_drop_state_conditioning,
+    validate_settings,
 )
 
 
@@ -523,6 +525,48 @@ class TestTrainingPipeline(unittest.TestCase):
                     training_mode=STATE_CONDITIONED_MIX_MODE,
                     readiness_report_path=blocked_path,
                 )
+
+            with self.assertRaisesRegex(ContractError, "Gate 1 is not PASS"):
+                load_training_contracts(
+                    dataset_dir,
+                    tokenizer_dir,
+                    conditioned_config,
+                    training_mode=STATE_CONDITIONED_MIX_MODE,
+                    readiness_report_path=blocked_path,
+                    allow_not_ready_gate1=True,
+                )
+
+            not_ready_report = json.loads(report_path.read_text(encoding="utf-8"))
+            not_ready_report["gate_1"]["status"] = "NOT_READY"
+            not_ready_report["decision"]["status"] = "BLOCKED"
+            not_ready_report["decision"]["state_conditioned_training_authorised"] = (
+                False
+            )
+            not_ready_report["decision"]["state_ablation_authorised"] = False
+            not_ready_path = root / "not_ready_gate1.json"
+            _write_json(not_ready_path, not_ready_report)
+
+            with self.assertRaisesRegex(ContractError, "Gate 1 is not PASS"):
+                load_training_contracts(
+                    dataset_dir,
+                    tokenizer_dir,
+                    conditioned_config,
+                    training_mode=STATE_CONDITIONED_MIX_MODE,
+                    readiness_report_path=not_ready_path,
+                )
+
+            _, override_contracts = load_training_contracts(
+                dataset_dir,
+                tokenizer_dir,
+                conditioned_config,
+                training_mode=STATE_CONDITIONED_MIX_MODE,
+                readiness_report_path=not_ready_path,
+                allow_not_ready_gate1=True,
+            )
+            self.assertEqual(
+                override_contracts.readiness_report_sha256,
+                _descriptor(not_ready_path)["sha256"],
+            )
 
             above_ceiling_root = root / "above_ceiling"
             (
@@ -1267,6 +1311,174 @@ class TestTrainingPipeline(unittest.TestCase):
             self.assertEqual(
                 full_result["last_metrics"]["val_log_ppl"],
                 resumed_result["last_metrics"]["val_log_ppl"],
+            )
+
+    def test_state_conditioning_dropout_and_full_eval_on_checkpoint(self):
+        self.assertFalse(
+            any(
+                should_drop_state_conditioning(step, 0.0, seed=99) for step in range(50)
+            )
+        )
+        draws_a = [
+            should_drop_state_conditioning(step, 0.30, seed=20260728)
+            for step in range(500)
+        ]
+        draws_b = [
+            should_drop_state_conditioning(step, 0.30, seed=20260728)
+            for step in range(500)
+        ]
+        self.assertEqual(draws_a, draws_b)
+        self.assertTrue(100 <= sum(draws_a) <= 200)
+
+        with self.assertRaisesRegex(
+            ValueError,
+            "state_conditioning_dropout must be 0.0",
+        ):
+            validate_settings(_tiny_settings(state_conditioning_dropout=0.2))
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (
+                dataset_dir,
+                tokenizer_dir,
+                conditioned_config,
+                _,
+            ) = _write_state_conditioned_fixture(root, build_report=False)
+            extra_val = _state_conditioned_row(
+                split="validation",
+                session_id="session-val-c",
+                turn=1,
+                timestamp="2026-11-15T00:00:05+00:00",
+                variant=0,
+            )
+            stateful_path = dataset_dir / "stateful_turns.jsonl"
+            with stateful_path.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(extra_val, sort_keys=True) + "\n")
+            _write_json(
+                dataset_dir / "manifest.json",
+                {
+                    "outputs": {
+                        "documents.jsonl": _descriptor(dataset_dir / "documents.jsonl"),
+                        "stateful_turns.jsonl": _descriptor(stateful_path),
+                    }
+                },
+            )
+            gate_2 = evaluate_state_material_gate(
+                dataset_dir=dataset_dir,
+                activation_ceiling=ACTIVATION_CEILING,
+            )
+            report_path = root / "readiness_report_3val.json"
+            _write_json(
+                report_path,
+                {
+                    "format_version": AUDIT_FORMAT_VERSION,
+                    "test": "pre_state_conditioning_two_gate_readiness",
+                    "gate_1": {"gate": "base_model_readiness", "status": "PASS"},
+                    "gate_2": gate_2,
+                    "decision": {
+                        "state_ablation_authorised": True,
+                        "state_conditioned_training_authorised": True,
+                        "dense_base_pretraining_only": False,
+                        "status": "PASS",
+                    },
+                },
+            )
+
+            dropout_settings = _tiny_settings(
+                max_steps=6,
+                batch_size=1,
+                training_mode=STATE_CONDITIONED_MIX_MODE,
+                state_mix_ratio=0.50,
+                state_conditioning_dropout=0.50,
+            )
+            device = torch.device("cpu")
+
+            full_dir = root / "dropout_full"
+            full_run = run_training(
+                model_config=conditioned_config,
+                dataset_dir=dataset_dir,
+                tokenizer_dir=tokenizer_dir,
+                run_dir=full_dir,
+                settings=dropout_settings,
+                device=device,
+                eval_every=6,
+                eval_batches=2,
+                checkpoint_every=6,
+                readiness_report_path=report_path,
+                full_eval_on_checkpoint=True,
+            )
+
+            resumed_dir = root / "dropout_resumed"
+            run_training(
+                model_config=conditioned_config,
+                dataset_dir=dataset_dir,
+                tokenizer_dir=tokenizer_dir,
+                run_dir=resumed_dir,
+                settings=dropout_settings,
+                device=device,
+                eval_every=6,
+                eval_batches=2,
+                checkpoint_every=6,
+                stop_after_step=3,
+                readiness_report_path=report_path,
+                full_eval_on_checkpoint=True,
+            )
+            resumed_run = run_training(
+                model_config=conditioned_config,
+                dataset_dir=dataset_dir,
+                tokenizer_dir=tokenizer_dir,
+                run_dir=resumed_dir,
+                settings=dropout_settings,
+                device=device,
+                eval_every=6,
+                eval_batches=2,
+                checkpoint_every=6,
+                resume="latest",
+                readiness_report_path=report_path,
+                full_eval_on_checkpoint=True,
+            )
+
+            self.assertEqual(
+                full_run["last_metrics"]["val_log_ppl"],
+                resumed_run["last_metrics"]["val_log_ppl"],
+            )
+            ckpt_full = torch.load(
+                full_dir / "step_00000006.pt",
+                map_location="cpu",
+                weights_only=False,
+            )
+            ckpt_resumed = torch.load(
+                resumed_dir / "step_00000006.pt",
+                map_location="cpu",
+                weights_only=False,
+            )
+            for name, expected in ckpt_full["model_state"].items():
+                self.assertTrue(
+                    torch.equal(expected, ckpt_resumed["model_state"][name]),
+                    name,
+                )
+
+            tokenizer = AuroraTokenizer.load(tokenizer_dir)
+            val_stateful = build_stateful_dataset(
+                dataset_dir / "stateful_turns.jsonl",
+                tokenizer,
+                "validation",
+                context_length=conditioned_config.context_length,
+            )
+            model = AuroraLM(conditioned_config)
+            model.load_state_dict(ckpt_full["model_state"])
+            expected_full_ablation = evaluate_state_ablations(
+                model,
+                val_stateful,
+                batch_size=1,
+                max_batches=len(val_stateful),
+                device=device,
+                amp="none",
+                permutation_seed=dropout_settings.seed + 10_000,
+            )
+            self.assertEqual(
+                full_run["last_metrics"]["val_log_ppl"],
+                expected_full_ablation,
             )
 
 

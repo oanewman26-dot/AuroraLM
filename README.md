@@ -265,9 +265,14 @@ automated agents are in [AGENTS.md](AGENTS.md).
 ## Roadmap and status
 
 The current milestone and the dated verification record are in
-[docs/STATUS.md](docs/STATUS.md). The experimental plan and the research
-boundaries are in [docs/EXPERIMENTAL_PLAN.md](docs/EXPERIMENTAL_PLAN.md). The
-longer technical plan is available in
+[docs/STATUS.md](docs/STATUS.md). The first single-seed v4 pilot ablation
+report (executed under an owner Gate 1 override; positive for state-presence
+domain conditioning, null for aligned-vs-shuffled turn differentiation at a
+5,000-step scratch budget) is in
+[docs/PILOT_ABLATION_REPORT.md](docs/PILOT_ABLATION_REPORT.md). The experimental
+plan and the research boundaries are in
+[docs/EXPERIMENTAL_PLAN.md](docs/EXPERIMENTAL_PLAN.md). The longer technical
+plan is available in
 [AuroraLM - State-Driven MoE Roadmap](./docs/AuroraLM%20-%20State-Driven%20MoE%20Roadmap.txt).
 
 Near-term public milestones:

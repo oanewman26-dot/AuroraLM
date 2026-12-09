@@ -340,6 +340,34 @@ class TestDatasetBuilder(unittest.TestCase):
             with self.assertRaisesRegex(DatasetError, "regulator 'arousal'"):
                 prepare_dataset(synthetic_rollout_paths=[rollouts_path])
 
+    def test_code_jsonl_preserves_newlines_and_indentation(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            code_path = root / "python_edu.jsonl"
+            snippet = "def add_numbers(a, b):\r\n    result = a + b  \r\n\r\n    return result\n"
+            code_path.write_text(
+                json.dumps({"text": snippet}) + "\n",
+                encoding="utf-8",
+            )
+            out_dir = root / "code_built"
+            rc = dataset_module.main(
+                [
+                    "build",
+                    "--code-jsonl",
+                    str(code_path),
+                    "--output",
+                    str(out_dir),
+                ]
+            )
+            self.assertEqual(rc, 0)
+            doc = json.loads(
+                (out_dir / "documents.jsonl").read_text(encoding="utf-8").strip()
+            )
+            self.assertEqual(
+                doc["text"],
+                "def add_numbers(a, b):\n    result = a + b\n\n    return result",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

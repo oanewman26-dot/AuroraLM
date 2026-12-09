@@ -63,3 +63,30 @@ Total:                    65 passed
   zero post-fix exact state-aligned turns. State-conditioned training, the
   correct/no-state/shuffled-state ablation, and state-influenced MoE routing
   remain unauthorised.
+
+## Verified development status — 2026-12-08
+
+- Gate 2 (`state_material_readiness`) is `PASS` on `data/aurora_stateful_v4_20261114`
+  and [calibration/activation_calibration_v3.json](../calibration/activation_calibration_v3.json):
+  19,649 valid `aurora-state-171-effective/v4` captures (19,489 distinct state
+  vectors, 13,826 train / 1,327 validation usable text pairs across 407 source
+  logs) within the frozen ceiling `0.6755945865328331`.
+- Gate 1 (`base_model_readiness`) completed blinded semantic scoring on
+  `runs/pilot_dense_local_i5_phase2` as `NOT_READY` (candidate semantic means
+  `0.00`–`0.67` vs `2.5` threshold; audit receipt SHA-256
+  `9957cf03506f6bd0736eafc3d4ed264d8c8bb4bd4170ba762046b0e0262f381c`).
+- Under an explicit owner Gate 1 override (`--allow-not-ready-gate1`), a
+  single-seed (`20260728`), 5,000-step two-arm `state_conditioned_mix` pilot
+  ablation was executed on CPU (`control_pilot` 8,350,976 parameters vs `pilot`
+  9,994,960 parameters) and recorded in
+  [PILOT_ABLATION_REPORT.md](PILOT_ABLATION_REPORT.md) and
+  [benchmarks/pilot_ablation_results.json](benchmarks/pilot_ablation_results.json).
+- State presence lowered stateful-turn validation log-perplexity relative to
+  within-checkpoint `no_state` (`-0.7040` nats on the 80-turn recorded slice;
+  `-0.6943` nats across all 1,327 validation turns) and relative to
+  `control_pilot` (`-0.0680` recorded; `-0.0703` full split), but aligned
+  `correct_state` was indistinguishable from `shuffled_state` across the full
+  1,327-turn validation split (`+0.000056` nats; `-0.001355` nats on the
+  80-turn recorded slice). Turn-specific state conditioning is not yet
+  demonstrated at this budget, and state-influenced MoE routing
+  (`state_prior_scale > 0`) remains unauthorised.
