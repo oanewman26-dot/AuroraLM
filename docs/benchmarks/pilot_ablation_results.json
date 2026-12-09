@@ -1,0 +1,168 @@
+{
+  "arms": {
+    "control": {
+      "best_validation_loss": 5.938216638565064,
+      "best_validation_perplexity": 379.2579720463753,
+      "best_validation_step": 5000,
+      "checkpoint_file": "step_00005000.pt",
+      "checkpoint_sha256": "92abba44b043e2aa663c601dbb07d61c5ba487fc77463e2e262a20d787fbe7b9",
+      "completed_steps": 5000,
+      "final_train_loss": 3.57694935798645,
+      "final_validation_loss": 5.938216638565064,
+      "final_validation_perplexity": 379.2579720463753,
+      "full_split_val_log_ppl": {
+        "correct_state": 3.377578142156761,
+        "no_state": 3.377578142156761,
+        "shuffled_state": 3.377578142156761
+      },
+      "gradient_norm": {
+        "clipped_over_1": 49,
+        "evaluated_steps": 51,
+        "max": 4.872191429138184,
+        "mean": 2.5907441756012393,
+        "median": 2.5831398963928223,
+        "min": 0.123604916036129
+      },
+      "model_config": "control_pilot",
+      "parameters": 8350976,
+      "run_dir": "runs/pilot_ablation_v4_control",
+      "throughput_tokens_per_second": {
+        "mean": 718.0363900677406,
+        "median": 722.7470372730252
+      },
+      "val_log_ppl": {
+        "correct_state": 3.1313426860777134,
+        "no_state": 3.1313426860777134,
+        "shuffled_state": 3.1313426860777134
+      }
+    },
+    "state": {
+      "best_validation_loss": 5.942806124687195,
+      "best_validation_perplexity": 381.0025715912267,
+      "best_validation_step": 5000,
+      "checkpoint_file": "step_00005000.pt",
+      "checkpoint_sha256": "16411b973a873137d8d32c1821ce870c9f3db8267ee6fba42d2ea0590c370f6d",
+      "completed_steps": 5000,
+      "final_train_loss": 3.464352607727051,
+      "final_validation_loss": 5.942806124687195,
+      "final_validation_perplexity": 381.0025715912267,
+      "full_split_val_log_ppl": {
+        "correct_state": 3.3073231799699934,
+        "no_state": 4.00166306312324,
+        "shuffled_state": 3.307267540338266
+      },
+      "gradient_norm": {
+        "clipped_over_1": 49,
+        "evaluated_steps": 51,
+        "max": 4.2598490715026855,
+        "mean": 2.7593751929554284,
+        "median": 2.876922130584717,
+        "min": 0.23582246899604797
+      },
+      "model_config": "pilot",
+      "parameters": 9994960,
+      "run_dir": "runs/pilot_ablation_v4_state",
+      "throughput_tokens_per_second": {
+        "mean": 669.5979078077601,
+        "median": 672.7733108715041
+      },
+      "val_log_ppl": {
+        "correct_state": 3.063332986228074,
+        "no_state": 3.7672966407824164,
+        "shuffled_state": 3.064688295553505
+      }
+    }
+  },
+  "comparisons": {
+    "full_validation_split_1327_turns": {
+      "correct_minus_control_val_log_ppl": -0.07025496218676765,
+      "correct_minus_no_state_val_log_ppl": -0.6943398831532466,
+      "correct_minus_shuffled_state_val_log_ppl": 5.5639631727437576e-05,
+      "evaluated_supervised_tokens": 22783,
+      "evaluated_turns": 1327
+    },
+    "general_validation_20_batches": {
+      "state_minus_control_validation_loss": 0.004589486122131348,
+      "state_minus_control_validation_perplexity": 1.7445995448513878
+    },
+    "recorded_20_batch_slice_80_turns": {
+      "correct_minus_control_val_log_ppl": -0.06800969984963943,
+      "correct_minus_no_state_val_log_ppl": -0.7039636545543424,
+      "correct_minus_shuffled_state_val_log_ppl": -0.0013553093254310153,
+      "eval_batches": 20,
+      "evaluated_turns": 80
+    }
+  },
+  "contracts": {
+    "activation_ceiling": 0.6755945865328331,
+    "base_git_commit": "c54dac915d1b23f621b97a33f901ef396cdac574",
+    "calibration_manifest": "calibration/activation_calibration_v3.json",
+    "dataset_dir": "data/pilot_ablation_v4",
+    "dataset_manifest_sha256": "a8855a12d62aebe3007346909d120971adecccabeb8af95e3ccc1f296f996bcc",
+    "documents_counts": {
+      "total": 9911,
+      "train": 8879,
+      "train_packed_blocks": 19076,
+      "train_tokens": 9767369,
+      "validation": 1032,
+      "validation_packed_blocks": 2017,
+      "validation_tokens": 1032794
+    },
+    "documents_sha256": "ed049f3c3c2635985b6a5f62bba23971a94aef707f8c899d371852d858e15470",
+    "memorisation_shingle_audit": {
+      "candidate_shingles": 84,
+      "exact_matches": 0,
+      "shingle_words": 16
+    },
+    "readiness_audit": {
+      "gate_1_candidate_semantic_means": {
+        "clause_to_clause_coherence": 0.6666666666666666,
+        "prompt_intent_retention": 0.0,
+        "semantic_stability": 0.25
+      },
+      "gate_1_override_flag": "--allow-not-ready-gate1",
+      "gate_1_status": "NOT_READY",
+      "gate_2_status": "PASS",
+      "report_path": "runs/pilot_dense_local_i5_phase2/readiness_audit_v4.json",
+      "report_sha256": "9957cf03506f6bd0736eafc3d4ed264d8c8bb4bd4170ba762046b0e0262f381c"
+    },
+    "state_schema_fingerprint": "d66d0993e77af71b3af245165c0f12acba1602b532619698464d35a0f7fd523a",
+    "state_schema_version": "aurora-state-171-effective/v4",
+    "stateful_turns_counts": {
+      "source_logs": 407,
+      "total_valid_rows": 19649,
+      "train_rows": 18008,
+      "train_supervised_tokens": 238121,
+      "train_usable_pairs": 13826,
+      "validation_rows": 1641,
+      "validation_supervised_tokens": 22783,
+      "validation_usable_pairs": 1327
+    },
+    "stateful_turns_sha256": "3e596e5a5063519dd1b09e57bbe2d527920d74e3aac68c0daf75eb8d0815c34a",
+    "tokenizer_dir": "artifacts/aurora_bpe_8192_v1",
+    "tokenizer_fingerprint": "45cc10034fb48082d8c997c25a18a6d15f00f4b7335a231a1acdcf282030f14e",
+    "tokenizer_training_manifest_sha256": "fd62706682e381a26c0c78306a86773d8c0aa0e034dfa192f755ba08c58a6114"
+  },
+  "experiment": "pilot_v4_state_conditioning_ablation",
+  "format_version": 1,
+  "hyperparameters": {
+    "amp": "none",
+    "batch_size": 4,
+    "context_length": 512,
+    "device": "cpu",
+    "gradient_accumulation": 1,
+    "gradient_clip": 1.0,
+    "max_lr": 0.0001,
+    "max_steps": 5000,
+    "min_lr": 1e-05,
+    "permutation_seed": 20270728,
+    "seed": 20260728,
+    "state_mix_ratio": 0.2,
+    "training_mode": "state_conditioned_mix",
+    "warmup_steps": 100,
+    "weight_decay": 0.1
+  },
+  "replicated": false,
+  "seed_count": 1,
+  "verdict": "State presence improved stateful-turn validation log-perplexity relative to within-checkpoint no_state (-0.7040 on the 80-turn recorded slice; -0.6943 across all 1,327 validation turns) and relative to the matched control_pilot arm (-0.0680 recorded; -0.0703 full split), but aligned correct_state was practically indistinguishable from shuffled_state (-0.0014 on the 80-turn recorded slice; +0.0001 across all 1,327 validation turns). Under a single-seed 5,000-step from-scratch CPU budget (executed under explicit owner Gate 1 NOT_READY override), the model learned a state-presence domain indicator rather than turn-specific emotional differentiation."
+}
