@@ -382,6 +382,7 @@ def validate_readiness_report(
     *,
     dataset_dir: Path,
     expected_stateful_turns_sha256: str,
+    allow_not_ready_gate1: bool = False,
 ) -> str:
     if readiness_report_path is None:
         raise ContractError(
@@ -409,10 +410,15 @@ def validate_readiness_report(
     ):
         raise ContractError("Readiness gate report is missing gate or decision blocks.")
 
-    if gate_1.get("gate") != "base_model_readiness" or gate_1.get("status") != "PASS":
-        raise ContractError(
-            f"Readiness Gate 1 is not PASS (status={gate_1.get('status')!r})."
-        )
+    allowed_gate_1_statuses = (
+        {"PASS", "NOT_READY"} if allow_not_ready_gate1 else {"PASS"}
+    )
+    gate_1_status = gate_1.get("status")
+    if (
+        gate_1.get("gate") != "base_model_readiness"
+        or gate_1_status not in allowed_gate_1_statuses
+    ):
+        raise ContractError(f"Readiness Gate 1 is not PASS (status={gate_1_status!r}).")
     if (
         gate_2.get("gate") != "state_material_readiness"
         or gate_2.get("status") != "PASS"
@@ -420,13 +426,18 @@ def validate_readiness_report(
         raise ContractError(
             f"Readiness Gate 2 is not PASS (status={gate_2.get('status')!r})."
         )
-    if (
-        decision.get("status") != "PASS"
-        or decision.get("state_conditioned_training_authorised") is not True
-        or decision.get("state_ablation_authorised") is not True
-    ):
+    if gate_1_status == "PASS":
+        if (
+            decision.get("status") != "PASS"
+            or decision.get("state_conditioned_training_authorised") is not True
+            or decision.get("state_ablation_authorised") is not True
+        ):
+            raise ContractError(
+                "Readiness gate decision does not authorise state-conditioned training."
+            )
+    elif decision.get("status") != "BLOCKED":
         raise ContractError(
-            "Readiness gate decision does not authorise state-conditioned training."
+            "Readiness gate decision block is inconsistent with Gate 1 NOT_READY."
         )
 
     stateful_turns_info = gate_2.get("stateful_turns")
@@ -613,6 +624,7 @@ def load_training_contracts(
     readiness_report_path: Path | None = None,
     dense_ablation_receipt_path: Path | None = None,
     distill_mix_ratio: float = 0.0,
+    allow_not_ready_gate1: bool = False,
 ) -> tuple[AuroraTokenizer, TrainingContracts]:
     validate_model_config(model_config)
     if training_mode not in SUPPORTED_TRAINING_MODES:
@@ -636,7 +648,7 @@ def load_training_contracts(
             raise ContractError(
                 "state_prior_scale > 0.0 requires state conditioning (state_size > 0)."
             )
-        if training_mode != STATE_CONDITIONED_MIX_MODE:
+        if training_mode != STATE_CONDITIONED_MIX_MODE or allow_not_ready_gate1:
             raise ContractError(
                 "state_prior_scale > 0.0 requires state_conditioned_mix mode, "
                 "a passing readiness report, and a verified dense ablation receipt."
@@ -644,6 +656,10 @@ def load_training_contracts(
     if training_mode == TRAINING_MODE and readiness_report_path is not None:
         raise ValueError(
             "readiness_report_path is supported only in state_conditioned_mix mode."
+        )
+    if training_mode == TRAINING_MODE and allow_not_ready_gate1:
+        raise ValueError(
+            "allow_not_ready_gate1 is supported only in state_conditioned_mix mode."
         )
     if training_mode == TRAINING_MODE and dense_ablation_receipt_path is not None:
         raise ValueError(
@@ -713,6 +729,7 @@ def load_training_contracts(
             readiness_report_path,
             dataset_dir=dataset_dir,
             expected_stateful_turns_sha256=stateful_turns_hash,
+            allow_not_ready_gate1=allow_not_ready_gate1,
         )
         activation_ceiling_contract = ACTIVATION_CEILING
 
@@ -2216,6 +2233,7 @@ def run_training(
     stop_after_step: int | None = None,
     readiness_report_path: Path | None = None,
     dense_ablation_receipt_path: Path | None = None,
+    allow_not_ready_gate1: bool = False,
 ) -> dict[str, Any]:
     validate_model_config(model_config)
     validate_settings(settings)
@@ -2243,6 +2261,7 @@ def run_training(
         readiness_report_path=readiness_report_path,
         dense_ablation_receipt_path=dense_ablation_receipt_path,
         distill_mix_ratio=settings.distill_mix_ratio,
+        allow_not_ready_gate1=allow_not_ready_gate1,
     )
     documents_path = dataset_dir / DOCUMENTS_FILENAME
     print("Packing deterministic train split...")
@@ -2745,6 +2764,14 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--allow-not-ready-gate1",
+        action="store_true",
+        help=(
+            "Explicit owner override allowing state_conditioned_mix when "
+            "Gate 1 completed semantic review as NOT_READY while Gate 2 is PASS."
+        ),
+    )
+    parser.add_argument(
         "--dense-ablation-receipt",
         type=Path,
         help=(
@@ -2899,6 +2926,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         stop_after_step=args.stop_after_step,
         readiness_report_path=args.readiness_report,
         dense_ablation_receipt_path=args.dense_ablation_receipt,
+        allow_not_ready_gate1=args.allow_not_ready_gate1,
     )
     print(
         f"Training stopped cleanly at step {result['completed_steps']}. "

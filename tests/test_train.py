@@ -524,6 +524,48 @@ class TestTrainingPipeline(unittest.TestCase):
                     readiness_report_path=blocked_path,
                 )
 
+            with self.assertRaisesRegex(ContractError, "Gate 1 is not PASS"):
+                load_training_contracts(
+                    dataset_dir,
+                    tokenizer_dir,
+                    conditioned_config,
+                    training_mode=STATE_CONDITIONED_MIX_MODE,
+                    readiness_report_path=blocked_path,
+                    allow_not_ready_gate1=True,
+                )
+
+            not_ready_report = json.loads(report_path.read_text(encoding="utf-8"))
+            not_ready_report["gate_1"]["status"] = "NOT_READY"
+            not_ready_report["decision"]["status"] = "BLOCKED"
+            not_ready_report["decision"]["state_conditioned_training_authorised"] = (
+                False
+            )
+            not_ready_report["decision"]["state_ablation_authorised"] = False
+            not_ready_path = root / "not_ready_gate1.json"
+            _write_json(not_ready_path, not_ready_report)
+
+            with self.assertRaisesRegex(ContractError, "Gate 1 is not PASS"):
+                load_training_contracts(
+                    dataset_dir,
+                    tokenizer_dir,
+                    conditioned_config,
+                    training_mode=STATE_CONDITIONED_MIX_MODE,
+                    readiness_report_path=not_ready_path,
+                )
+
+            _, override_contracts = load_training_contracts(
+                dataset_dir,
+                tokenizer_dir,
+                conditioned_config,
+                training_mode=STATE_CONDITIONED_MIX_MODE,
+                readiness_report_path=not_ready_path,
+                allow_not_ready_gate1=True,
+            )
+            self.assertEqual(
+                override_contracts.readiness_report_sha256,
+                _descriptor(not_ready_path)["sha256"],
+            )
+
             above_ceiling_root = root / "above_ceiling"
             (
                 bad_dataset_dir,
