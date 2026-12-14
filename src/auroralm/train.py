@@ -346,11 +346,29 @@ def resolve_device(requested: str) -> torch.device:
     return torch.device(requested)
 
 
+def _cuda_supports_native_bf16(device: torch.device) -> bool:
+    """Return True only when the accelerator supports native hardware bfloat16."""
+    if getattr(torch.version, "hip", None):
+        return bool(torch.cuda.is_bf16_supported())
+    if not torch.cuda.is_available():
+        return False
+    device_index = (
+        device.index if device.index is not None else torch.cuda.current_device()
+    )
+    major, _minor = torch.cuda.get_device_capability(device_index)
+    if major < 8:
+        return False
+    try:
+        return bool(torch.cuda.is_bf16_supported(including_emulation=False))
+    except TypeError:
+        return bool(torch.cuda.is_bf16_supported())
+
+
 def resolve_amp(requested: str, device: torch.device) -> str:
     if requested == "auto":
         if device.type != "cuda":
             return "none"
-        return "bfloat16" if torch.cuda.is_bf16_supported() else "float16"
+        return "bfloat16" if _cuda_supports_native_bf16(device) else "float16"
     if requested == "float16" and device.type != "cuda":
         raise TrainingError("float16 AMP is supported only on CUDA by this trainer.")
     if requested == "bfloat16" and device.type not in {"cpu", "cuda"}:
@@ -2915,6 +2933,8 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--checkpoint-every",
+        "--save-every",
+        dest="checkpoint_every",
         type=int,
         default=PILOT.checkpoint_every,
     )

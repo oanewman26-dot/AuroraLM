@@ -4,6 +4,7 @@ import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
 
 import torch
 
@@ -36,6 +37,7 @@ from auroralm.train import (
     STATE_CONDITIONED_MIX_MODE,
     ContractError,
     DeterministicBatchSampler,
+    TrainingError,
     TrainingSettings,
     _build_parser,
     build_packed_dataset,
@@ -47,6 +49,7 @@ from auroralm.train import (
     is_stateful_microstep,
     learning_rate_for_step,
     load_training_contracts,
+    resolve_amp,
     run_training,
     select_microstep_source,
     should_drop_state_conditioning,
@@ -1480,6 +1483,45 @@ class TestTrainingPipeline(unittest.TestCase):
                 full_run["last_metrics"]["val_log_ppl"],
                 expected_full_ablation,
             )
+
+    def test_sm75_t4_selects_float16_amp_instead_of_emulated_bfloat16(self):
+        self.assertEqual(resolve_amp("auto", torch.device("cpu")), "none")
+        with self.assertRaisesRegex(TrainingError, "supported only on CUDA"):
+            resolve_amp("float16", torch.device("cpu"))
+
+        parsed = _build_parser().parse_args(
+            ["--run-dir", "runs/tmp", "--save-every", "500"]
+        )
+        self.assertEqual(parsed.checkpoint_every, 500)
+
+        def emulated_bf16(including_emulation: bool = True) -> bool:
+            return including_emulation
+
+        with (
+            patch("torch.cuda.is_available", return_value=True),
+            patch("torch.cuda.current_device", return_value=0),
+            patch("torch.cuda.get_device_capability", return_value=(7, 5)),
+            patch("torch.cuda.is_bf16_supported", side_effect=emulated_bf16),
+        ):
+            self.assertEqual(resolve_amp("auto", torch.device("cuda")), "float16")
+
+        # Even if a legacy signature ignores including_emulation and returns True,
+        # Turing sm_75 (major < 8) must still resolve to native Tensor-Core float16.
+        with (
+            patch("torch.cuda.is_available", return_value=True),
+            patch("torch.cuda.current_device", return_value=0),
+            patch("torch.cuda.get_device_capability", return_value=(7, 5)),
+            patch("torch.cuda.is_bf16_supported", return_value=True),
+        ):
+            self.assertEqual(resolve_amp("auto", torch.device("cuda:0")), "float16")
+
+        with (
+            patch("torch.cuda.is_available", return_value=True),
+            patch("torch.cuda.current_device", return_value=0),
+            patch("torch.cuda.get_device_capability", return_value=(8, 0)),
+            patch("torch.cuda.is_bf16_supported", return_value=True),
+        ):
+            self.assertEqual(resolve_amp("auto", torch.device("cuda")), "bfloat16")
 
 
 def _state_conditioned_row(
