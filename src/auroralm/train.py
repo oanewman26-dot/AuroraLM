@@ -377,6 +377,11 @@ def resolve_amp(requested: str, device: torch.device) -> str:
 
 
 def set_reproducible_seed(seed: int, deterministic: bool) -> None:
+    if deterministic:
+        # CUDA >= 10.2 (including CUDA 12.x / 13.x) requires a deterministic
+        # CuBLAS workspace configuration before GEMM kernels execute under
+        # torch.use_deterministic_algorithms(True).
+        os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
     random.seed(seed)
     torch.manual_seed(seed)
     if torch.cuda.is_available():
@@ -1893,10 +1898,20 @@ def _restore_rng_state(state: Mapping[str, Any]) -> None:
     if python_state is None or not isinstance(torch_cpu_state, torch.Tensor):
         raise ContractError("Checkpoint RNG state is incomplete.")
     random.setstate(python_state)
-    torch.set_rng_state(torch_cpu_state.to(device="cpu"))
+    torch.set_rng_state(torch_cpu_state.to(device="cpu", dtype=torch.uint8))
     cuda_state = state.get("torch_cuda")
     if cuda_state is not None and torch.cuda.is_available():
-        torch.cuda.set_rng_state_all(cuda_state)
+        if not isinstance(cuda_state, Sequence) or not all(
+            isinstance(item, torch.Tensor) for item in cuda_state
+        ):
+            raise ContractError("Checkpoint CUDA RNG state is invalid.")
+        # load_checkpoint(..., map_location=device) moves checkpoint tensors
+        # onto the target CUDA device, whereas torch.cuda.set_rng_state_all
+        # requires CPU ByteTensors.
+        cpu_cuda_states = [
+            item.to(device="cpu", dtype=torch.uint8) for item in cuda_state
+        ]
+        torch.cuda.set_rng_state_all(cpu_cuda_states)
 
 
 def _runtime_contract() -> dict[str, str]:

@@ -1,5 +1,7 @@
 import hashlib
 import json
+import os
+import random
 import tempfile
 import unittest
 from dataclasses import replace
@@ -40,6 +42,8 @@ from auroralm.train import (
     TrainingError,
     TrainingSettings,
     _build_parser,
+    _create_grad_scaler,
+    _restore_rng_state,
     build_packed_dataset,
     build_shuffled_state_indices,
     build_stateful_dataset,
@@ -52,6 +56,7 @@ from auroralm.train import (
     resolve_amp,
     run_training,
     select_microstep_source,
+    set_reproducible_seed,
     should_drop_state_conditioning,
     validate_settings,
 )
@@ -1515,13 +1520,65 @@ class TestTrainingPipeline(unittest.TestCase):
         ):
             self.assertEqual(resolve_amp("auto", torch.device("cuda:0")), "float16")
 
+        # Colab Pro A100 (Ampere sm_80) and L4 (Ada sm_89) select native bfloat16.
+        for capability in ((8, 0), (8, 9)):
+            with (
+                patch("torch.cuda.is_available", return_value=True),
+                patch("torch.cuda.current_device", return_value=0),
+                patch("torch.cuda.get_device_capability", return_value=capability),
+                patch("torch.cuda.is_bf16_supported", return_value=True),
+            ):
+                self.assertEqual(resolve_amp("auto", torch.device("cuda")), "bfloat16")
+
+        with patch("torch.amp.GradScaler") as mock_scaler:
+            _create_grad_scaler("float16")
+            mock_scaler.assert_called_once_with("cuda", enabled=True)
+        with patch("torch.amp.GradScaler") as mock_scaler:
+            _create_grad_scaler("bfloat16")
+            mock_scaler.assert_called_once_with("cuda", enabled=False)
+
+    def test_cuda13_deterministic_cublas_env_and_cuda_rng_restore(self):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("CUBLAS_WORKSPACE_CONFIG", None)
+            set_reproducible_seed(42, deterministic=True)
+            self.assertEqual(os.environ.get("CUBLAS_WORKSPACE_CONFIG"), ":4096:8")
+
+        with patch.dict(
+            os.environ,
+            {"CUBLAS_WORKSPACE_CONFIG": ":16:8"},
+            clear=False,
+        ):
+            set_reproducible_seed(42, deterministic=True)
+            self.assertEqual(os.environ.get("CUBLAS_WORKSPACE_CONFIG"), ":16:8")
+
+        captured_cuda_states: list[list[torch.Tensor]] = []
+        fake_cuda_rng = torch.tensor([1, 2, 3, 4], dtype=torch.int64)
         with (
             patch("torch.cuda.is_available", return_value=True),
-            patch("torch.cuda.current_device", return_value=0),
-            patch("torch.cuda.get_device_capability", return_value=(8, 0)),
-            patch("torch.cuda.is_bf16_supported", return_value=True),
+            patch(
+                "torch.cuda.set_rng_state_all",
+                side_effect=lambda states: captured_cuda_states.append(list(states)),
+            ),
         ):
-            self.assertEqual(resolve_amp("auto", torch.device("cuda")), "bfloat16")
+            _restore_rng_state(
+                {
+                    "python": random.getstate(),
+                    "torch_cpu": torch.get_rng_state(),
+                    "torch_cuda": [fake_cuda_rng],
+                }
+            )
+            self.assertEqual(len(captured_cuda_states), 1)
+            self.assertEqual(captured_cuda_states[0][0].device.type, "cpu")
+            self.assertEqual(captured_cuda_states[0][0].dtype, torch.uint8)
+
+            with self.assertRaisesRegex(ContractError, "CUDA RNG state is invalid"):
+                _restore_rng_state(
+                    {
+                        "python": random.getstate(),
+                        "torch_cpu": torch.get_rng_state(),
+                        "torch_cuda": "invalid",
+                    }
+                )
 
 
 def _state_conditioned_row(
