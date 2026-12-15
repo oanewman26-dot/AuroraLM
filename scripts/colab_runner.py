@@ -1,16 +1,21 @@
-"""Reproducible Google Colab Free-Tier (NVIDIA T4, sm_75) runner for AuroraLM.
+"""Reproducible Google Colab / Colab Pro runner for AuroraLM.
 
-Provides four fail-closed subcommands designed for ephemeral 2-6 hour Colab
-sessions backed by Google Drive persistence and fast local NVMe scratch I/O:
+Targets verified Colab Pro Tesla T4 (16 GB VRAM, Turing sm_75, CUDA 13.0,
+float16 + GradScaler) while seamlessly supporting Colab Pro L4 (sm_89) and
+A100 (sm_80) bfloat16 runtimes backed by Google Drive persistence and fast
+local NVMe scratch I/O:
 
     bootstrap   clone/fast-forward origin/staging and install editable package
                 without clobbering Colab's preinstalled CUDA PyTorch wheel
-    preflight   verify torch>=2.14.1,<3, CUDA sm_75+ (T4 -> float16 AMP),
-                frozen tokenizer/calibration pins, and fast pytest checks
+    preflight   verify nvidia-smi, torch>=2.14.1,<3, CUDA sm_75+ AMP selection,
+                /content/drive/MyDrive mount writability, frozen pins, and
+                fast pytest checks
     stage-data  sync a prepared dataset from Google Drive to local Colab NVMe
                 (/content/data/...), reusing verified files and checking Gate 2
+    smoke-g0    validate staged dataset contracts and execute a 2-step train +
+                checkpoint + --resume latest smoke check before Stage G1
     train       launch or seamlessly --resume latest an auroralm.train stage
-                into a persistent Google Drive run directory across disconnects
+                into a persistent Google Drive run directory across sessions
 """
 
 from __future__ import annotations
@@ -18,16 +23,21 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_REPO_URL = "https://github.com/oanewman26-dot/LLM_Development.git"
+DEFAULT_REPO_URL = "https://github.com/oanewman26-dot/AuroraLM.git"
+DEFAULT_REPO_DIR = Path("/content/AuroraLM")
+DEFAULT_DRIVE_ROOT = Path("/content/drive/MyDrive")
 DEFAULT_BRANCH = "staging"
 FROZEN_V4_STATEFUL_SHA256 = (
     "3e596e5a5063519dd1b09e57bbe2d527920d74e3aac68c0daf75eb8d0815c34a"
@@ -39,13 +49,14 @@ FROZEN_ACTIVATION_CEILING = 0.6755945865328331
 MINIMUM_TORCH_VERSION = (2, 14, 1)
 MAXIMUM_TORCH_MAJOR = 3
 MINIMUM_CUDA_CAPABILITY = (7, 5)
+DEFAULT_CUBLAS_WORKSPACE_CONFIG = ":4096:8"
 
 _UNCHECKPOINTED_STUB_FILES = frozenset({"run_config.json", "metrics.jsonl"})
 _VERSION_PATTERN = re.compile(r"^(\d+)\.(\d+)(?:\.(\d+))?")
 
 
 class ColabRunnerError(RuntimeError):
-    """Raised when a Colab preflight, dataset, or resume invariant fails."""
+    """Raised when a Colab preflight, Drive, dataset, or resume invariant fails."""
 
 
 def _emit(message: str, *, error: bool = False) -> None:
@@ -73,6 +84,71 @@ def parse_version_triple(version_text: str) -> tuple[int, int, int]:
     return major, minor, patch
 
 
+def query_nvidia_smi() -> dict[str, str] | None:
+    """Return GPU name, driver version, and memory reported by nvidia-smi, if present."""
+    binary = shutil.which("nvidia-smi")
+    if binary is None:
+        return None
+    try:
+        completed = subprocess.run(
+            [
+                binary,
+                "--query-gpu=name,driver_version,memory.total",
+                "--format=csv,noheader",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=True,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    first_line = next(
+        (line.strip() for line in completed.stdout.splitlines() if line.strip()),
+        "",
+    )
+    if not first_line:
+        return None
+    parts = [part.strip() for part in first_line.split(",")]
+    if len(parts) < 3:
+        return {"raw": first_line}
+    return {
+        "gpu_name": parts[0],
+        "driver_version": parts[1],
+        "memory_total": parts[2],
+    }
+
+
+def verify_drive_mount(drive_root: Path = DEFAULT_DRIVE_ROOT) -> dict[str, Any]:
+    """Verify Google Drive is mounted and writable with atomic fsync durability."""
+    drive_root = Path(drive_root)
+    if not drive_root.is_dir():
+        raise ColabRunnerError(
+            f"Google Drive mount directory not found: {drive_root}. "
+            "Run drive.mount('/content/drive') before starting."
+        )
+    probe_path = drive_root / f".auroralm_drive_probe_{os.getpid()}.tmp"
+    try:
+        with probe_path.open("wb") as handle:
+            handle.write(b"auroralm-drive-ok\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+    except OSError as exc:
+        raise ColabRunnerError(
+            f"Google Drive directory is not writable: {drive_root} ({exc})."
+        ) from exc
+    finally:
+        if probe_path.exists():
+            try:
+                probe_path.unlink()
+            except OSError:
+                pass
+    return {
+        "drive_root": str(drive_root),
+        "writable": True,
+    }
+
+
 def verify_torch_and_gpu(
     *,
     require_t4: bool = False,
@@ -95,7 +171,7 @@ def verify_torch_and_gpu(
     if not torch.cuda.is_available():
         raise ColabRunnerError(
             "torch.cuda.is_available() is False. In Google Colab, select "
-            "Runtime -> Change runtime type -> T4 GPU before running."
+            "Runtime -> Change runtime type -> T4 / L4 / A100 GPU before running."
         )
 
     device_index = torch.cuda.current_device()
@@ -116,12 +192,14 @@ def verify_torch_and_gpu(
     props = torch.cuda.get_device_properties(device_index)
     vram_bytes = int(getattr(props, "total_memory", 0))
     resolved_amp = resolve_amp("auto", torch.device("cuda", device_index))
-    if capability == (7, 5) and resolved_amp != "float16":
+    if capability < (8, 0) and resolved_amp != "float16":
         raise ColabRunnerError(
-            f"Expected float16 AMP on sm_75 T4, but resolve_amp returned {resolved_amp!r}."
+            f"Expected float16 AMP on sm_{major}{minor} ({device_name}), "
+            f"but resolve_amp returned {resolved_amp!r}."
         )
 
-    return {
+    smi_info = query_nvidia_smi()
+    result: dict[str, Any] = {
         "torch_version": torch_version,
         "cuda_version": torch.version.cuda,
         "device_name": device_name,
@@ -129,7 +207,14 @@ def verify_torch_and_gpu(
         "vram_gib": round(vram_bytes / float(1024**3), 2),
         "resolved_amp": resolved_amp,
         "grad_scaler_enabled": resolved_amp == "float16",
+        "cublas_workspace_config": os.environ.get(
+            "CUBLAS_WORKSPACE_CONFIG",
+            DEFAULT_CUBLAS_WORKSPACE_CONFIG,
+        ),
     }
+    if smi_info is not None:
+        result["nvidia_smi"] = smi_info
+    return result
 
 
 def verify_repo_pins(repo_dir: Path) -> dict[str, Any]:
@@ -170,7 +255,9 @@ def verify_repo_pins(repo_dir: Path) -> dict[str, Any]:
 
 
 def _default_run_cmd(cmd: Sequence[str], *, cwd: Path | None = None) -> int:
-    return subprocess.call(list(cmd), cwd=cwd)
+    env = dict(os.environ)
+    env.setdefault("CUBLAS_WORKSPACE_CONFIG", DEFAULT_CUBLAS_WORKSPACE_CONFIG)
+    return subprocess.call(list(cmd), cwd=cwd, env=env)
 
 
 def bootstrap_repo(
@@ -325,6 +412,129 @@ def stage_dataset_to_scratch(
     }
 
 
+def run_stage_g0_smoke(
+    *,
+    dataset_dir: Path,
+    tokenizer_dir: Path,
+    device_name: str = "auto",
+    amp: str = "auto",
+    expected_stateful_sha256: str | None = FROZEN_V4_STATEFUL_SHA256,
+    calibration_manifest_path: Path | None = None,
+) -> dict[str, Any]:
+    """Validate Stage G0 dataset contracts and run a 2-step train + resume smoke test."""
+    from auroralm.config import PILOT
+    from auroralm.readiness_gate import evaluate_state_material_gate
+    from auroralm.train import (
+        TrainingSettings,
+        resolve_amp,
+        resolve_device,
+        run_training,
+    )
+
+    dataset_dir = Path(dataset_dir)
+    tokenizer_dir = Path(tokenizer_dir)
+    manifest_path = dataset_dir / "manifest.json"
+    if not manifest_path.is_file():
+        raise ColabRunnerError(f"Dataset manifest not found: {manifest_path}")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    outputs = manifest.get("outputs")
+    if not isinstance(outputs, Mapping):
+        raise ColabRunnerError(f"Dataset manifest missing outputs: {manifest_path}")
+
+    if expected_stateful_sha256 is not None:
+        stateful_path = dataset_dir / "stateful_turns.jsonl"
+        if not stateful_path.is_file():
+            raise ColabRunnerError(
+                f"Expected stateful_turns.jsonl in {dataset_dir} for v4 pin check."
+            )
+        actual_sha = sha256_file(stateful_path)
+        if actual_sha != expected_stateful_sha256:
+            raise ColabRunnerError(
+                "Stage G0 stateful_turns.jsonl SHA-256 mismatch: "
+                f"expected {expected_stateful_sha256}, found {actual_sha}."
+            )
+        gate_2 = evaluate_state_material_gate(
+            dataset_dir=dataset_dir,
+            calibration_manifest_path=calibration_manifest_path,
+        )
+        if gate_2.get("status") != "PASS":
+            raise ColabRunnerError(
+                f"Stage G0 dataset failed Gate 2: {gate_2.get('reasons')}"
+            )
+
+    device = resolve_device(device_name)
+    resolved_amp = resolve_amp(amp, device)
+    smoke_config = replace(
+        PILOT,
+        name="pilot_g0_smoke",
+        context_length=64,
+        hidden_size=64,
+        num_layers=2,
+        num_attention_heads=4,
+        num_kv_heads=2,
+        intermediate_size=128,
+    )
+    settings = TrainingSettings(
+        max_steps=2,
+        batch_size=1,
+        gradient_accumulation=1,
+        max_lr=3e-4,
+        min_lr=3e-5,
+        warmup_steps=1,
+        weight_decay=0.01,
+        gradient_clip=1.0,
+        seed=20260728,
+        amp=resolved_amp,
+        deterministic=True,
+        max_train_documents=32,
+        max_validation_documents=16,
+    )
+    with tempfile.TemporaryDirectory(prefix="auroralm_g0_smoke_") as tmp:
+        smoke_run_dir = Path(tmp) / "run"
+        step1 = run_training(
+            model_config=smoke_config,
+            dataset_dir=dataset_dir,
+            tokenizer_dir=tokenizer_dir,
+            run_dir=smoke_run_dir,
+            settings=settings,
+            device=device,
+            eval_every=1,
+            eval_batches=1,
+            checkpoint_every=1,
+            progress_every=1,
+            stop_after_step=1,
+        )
+        if step1.get("completed_steps") != 1:
+            raise ColabRunnerError(
+                "Stage G0 smoke run failed to stop cleanly at step 1."
+            )
+        step2 = run_training(
+            model_config=smoke_config,
+            dataset_dir=dataset_dir,
+            tokenizer_dir=tokenizer_dir,
+            run_dir=smoke_run_dir,
+            settings=settings,
+            device=device,
+            eval_every=1,
+            eval_batches=1,
+            checkpoint_every=1,
+            progress_every=1,
+            resume="latest",
+        )
+        if step2.get("completed_steps") != 2:
+            raise ColabRunnerError(
+                "Stage G0 smoke run failed to resume cleanly to step 2."
+            )
+
+    return {
+        "dataset_dir": str(dataset_dir),
+        "device": str(device),
+        "resolved_amp": resolved_amp,
+        "resumed_steps_verified": 2,
+        "status": "PASS",
+    }
+
+
 def prepare_resumable_run_dir(
     run_dir: Path,
     *,
@@ -421,6 +631,55 @@ def _strip_init_from_args(args: Sequence[str]) -> list[str]:
     return filtered
 
 
+def _pin_resume_amp_from_run_config(
+    run_dir: Path,
+    args: Sequence[str],
+) -> list[str]:
+    """Preserve a run's recorded settings.amp across mid-run GPU switches (e.g. T4 -> L4)."""
+    run_config_path = run_dir / "run_config.json"
+    if not run_config_path.is_file():
+        return list(args)
+    try:
+        run_config = json.loads(run_config_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return list(args)
+    settings = run_config.get("settings") if isinstance(run_config, Mapping) else None
+    locked_amp = settings.get("amp") if isinstance(settings, Mapping) else None
+    if not isinstance(locked_amp, str) or locked_amp not in {
+        "none",
+        "float16",
+        "bfloat16",
+    }:
+        return list(args)
+
+    updated: list[str] = []
+    replaced = False
+    index = 0
+    tokens = list(args)
+    while index < len(tokens):
+        token = tokens[index]
+        if token == "--amp" and index + 1 < len(tokens):
+            if tokens[index + 1] == "auto":
+                updated.extend(["--amp", locked_amp])
+            else:
+                updated.extend([token, tokens[index + 1]])
+            replaced = True
+            index += 2
+            continue
+        if token.startswith("--amp="):
+            value = token.split("=", 1)[1]
+            updated.append(f"--amp={locked_amp}" if value == "auto" else token)
+            replaced = True
+            index += 1
+            continue
+        updated.append(token)
+        index += 1
+
+    if not replaced:
+        updated.extend(["--amp", locked_amp])
+    return updated
+
+
 def build_train_command(
     *,
     run_dir: Path,
@@ -447,6 +706,7 @@ def build_train_command(
 
     if action == "resume":
         cleaned_extra = _strip_init_from_args(cleaned_extra)
+        cleaned_extra = _pin_resume_amp_from_run_config(run_dir, cleaned_extra)
 
     cmd = [
         python_executable,
@@ -474,16 +734,18 @@ def _build_parser() -> argparse.ArgumentParser:
     boot.add_argument(
         "--repo-dir",
         type=Path,
-        default=Path("/content/LLM_Development"),
+        default=DEFAULT_REPO_DIR,
     )
     boot.add_argument("--repo-url", default=DEFAULT_REPO_URL)
     boot.add_argument("--branch", default=DEFAULT_BRANCH)
 
     pre = subparsers.add_parser(
         "preflight",
-        help="Verify T4 GPU, float16 AMP resolution, frozen pins, and fast tests.",
+        help="Verify GPU, AMP resolution, Google Drive mount, frozen pins, and fast tests.",
     )
     pre.add_argument("--repo-dir", type=Path, default=PROJECT_ROOT)
+    pre.add_argument("--drive-root", type=Path, default=DEFAULT_DRIVE_ROOT)
+    pre.add_argument("--skip-drive-check", action="store_true")
     pre.add_argument("--require-t4", action="store_true")
     pre.add_argument("--allow-older-sm", action="store_true")
     pre.add_argument("--skip-pytest", action="store_true")
@@ -503,6 +765,36 @@ def _build_parser() -> argparse.ArgumentParser:
         default=FROZEN_V4_STATEFUL_SHA256,
     )
     stage.add_argument(
+        "--no-stateful-pin",
+        action="store_true",
+        help="Skip frozen v4 stateful_turns.jsonl SHA-256 and Gate 2 checks.",
+    )
+
+    smoke = subparsers.add_parser(
+        "smoke-g0",
+        help="Validate Stage G0 dataset contracts and run a 2-step train/resume smoke test.",
+    )
+    smoke.add_argument(
+        "--dataset-dir",
+        type=Path,
+        default=Path("/content/data/pilot_gpu_ablation_v4"),
+    )
+    smoke.add_argument(
+        "--tokenizer-dir",
+        type=Path,
+        default=PROJECT_ROOT / "artifacts" / "aurora_bpe_8192_v1",
+    )
+    smoke.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
+    smoke.add_argument(
+        "--amp",
+        choices=("auto", "none", "bfloat16", "float16"),
+        default="auto",
+    )
+    smoke.add_argument(
+        "--expected-stateful-sha256",
+        default=FROZEN_V4_STATEFUL_SHA256,
+    )
+    smoke.add_argument(
         "--no-stateful-pin",
         action="store_true",
         help="Skip frozen v4 stateful_turns.jsonl SHA-256 and Gate 2 checks.",
@@ -539,6 +831,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 require_t4=args.require_t4,
                 allow_older_sm=args.allow_older_sm,
             )
+            drive_info: dict[str, Any] = (
+                {"checked": False}
+                if args.skip_drive_check
+                else verify_drive_mount(args.drive_root)
+            )
             pin_info = verify_repo_pins(args.repo_dir)
             if not args.skip_pytest:
                 rc = _default_run_cmd(
@@ -551,7 +848,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                     )
             _emit(
                 json.dumps(
-                    {"gpu": gpu_info, "pins": pin_info, "status": "PASS"},
+                    {
+                        "drive": drive_info,
+                        "gpu": gpu_info,
+                        "pins": pin_info,
+                        "status": "PASS",
+                    },
                     indent=2,
                     sort_keys=True,
                 )
@@ -568,6 +870,20 @@ def main(argv: Sequence[str] | None = None) -> int:
                 expected_stateful_sha256=expected_sha,
             )
             _emit(json.dumps(summary, indent=2, sort_keys=True))
+            return 0
+
+        if args.subcommand == "smoke-g0":
+            expected_sha = (
+                None if args.no_stateful_pin else args.expected_stateful_sha256
+            )
+            smoke_summary = run_stage_g0_smoke(
+                dataset_dir=args.dataset_dir,
+                tokenizer_dir=args.tokenizer_dir,
+                device_name=args.device,
+                amp=args.amp,
+                expected_stateful_sha256=expected_sha,
+            )
+            _emit(json.dumps(smoke_summary, indent=2, sort_keys=True))
             return 0
 
         if args.subcommand == "train":
