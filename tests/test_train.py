@@ -1206,6 +1206,50 @@ class TestTrainingPipeline(unittest.TestCase):
             )
             self.assertGreater(routing_head_delta, 0.0)
 
+            # 8. Gate 1 NOT_READY override unlocks state_prior_scale > 0.0 only when
+            # Gate 2 is PASS AND a qualifying dense ablation receipt is supplied.
+            not_ready_report = json.loads(report_path.read_text(encoding="utf-8"))
+            not_ready_report["gate_1"]["status"] = "NOT_READY"
+            not_ready_report["decision"]["status"] = "BLOCKED"
+            not_ready_report["decision"]["state_conditioned_training_authorised"] = (
+                False
+            )
+            not_ready_report["decision"]["state_ablation_authorised"] = False
+            not_ready_path = root / "not_ready_for_moe.json"
+            _write_json(not_ready_path, not_ready_report)
+
+            with self.assertRaisesRegex(ContractError, "Gate 1 is not PASS"):
+                load_training_contracts(
+                    dataset_dir,
+                    tokenizer_dir,
+                    gated_moe_config,
+                    training_mode=STATE_CONDITIONED_MIX_MODE,
+                    readiness_report_path=not_ready_path,
+                    dense_ablation_receipt_path=dense_pilot_dir,
+                )
+            with self.assertRaisesRegex(
+                ContractError,
+                "requires a verified dense ablation receipt",
+            ):
+                load_training_contracts(
+                    dataset_dir,
+                    tokenizer_dir,
+                    gated_moe_config,
+                    training_mode=STATE_CONDITIONED_MIX_MODE,
+                    readiness_report_path=not_ready_path,
+                    allow_not_ready_gate1=True,
+                )
+            _, override_moe_contracts = load_training_contracts(
+                dataset_dir,
+                tokenizer_dir,
+                gated_moe_config,
+                training_mode=STATE_CONDITIONED_MIX_MODE,
+                readiness_report_path=not_ready_path,
+                dense_ablation_receipt_path=dense_pilot_dir,
+                allow_not_ready_gate1=True,
+            )
+            self.assertIsNotNone(override_moe_contracts.dense_ablation_receipt_sha256)
+
     def test_distill_mix_ratio_schedules_synthetic_rollouts_and_resumes_cleanly(
         self,
     ) -> None:

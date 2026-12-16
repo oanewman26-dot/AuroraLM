@@ -686,7 +686,7 @@ def load_training_contracts(
             raise ContractError(
                 "state_prior_scale > 0.0 requires state conditioning (state_size > 0)."
             )
-        if training_mode != STATE_CONDITIONED_MIX_MODE or allow_not_ready_gate1:
+        if training_mode != STATE_CONDITIONED_MIX_MODE:
             raise ContractError(
                 "state_prior_scale > 0.0 requires state_conditioned_mix mode, "
                 "a passing readiness report, and a verified dense ablation receipt."
