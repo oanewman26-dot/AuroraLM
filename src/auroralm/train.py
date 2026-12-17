@@ -346,11 +346,29 @@ def resolve_device(requested: str) -> torch.device:
     return torch.device(requested)
 
 
+def _cuda_supports_native_bf16(device: torch.device) -> bool:
+    """Return True only when the accelerator supports native hardware bfloat16."""
+    if getattr(torch.version, "hip", None):
+        return bool(torch.cuda.is_bf16_supported())
+    if not torch.cuda.is_available():
+        return False
+    device_index = (
+        device.index if device.index is not None else torch.cuda.current_device()
+    )
+    major, _minor = torch.cuda.get_device_capability(device_index)
+    if major < 8:
+        return False
+    try:
+        return bool(torch.cuda.is_bf16_supported(including_emulation=False))
+    except TypeError:
+        return bool(torch.cuda.is_bf16_supported())
+
+
 def resolve_amp(requested: str, device: torch.device) -> str:
     if requested == "auto":
         if device.type != "cuda":
             return "none"
-        return "bfloat16" if torch.cuda.is_bf16_supported() else "float16"
+        return "bfloat16" if _cuda_supports_native_bf16(device) else "float16"
     if requested == "float16" and device.type != "cuda":
         raise TrainingError("float16 AMP is supported only on CUDA by this trainer.")
     if requested == "bfloat16" and device.type not in {"cpu", "cuda"}:
@@ -359,6 +377,11 @@ def resolve_amp(requested: str, device: torch.device) -> str:
 
 
 def set_reproducible_seed(seed: int, deterministic: bool) -> None:
+    if deterministic:
+        # CUDA >= 10.2 (including CUDA 12.x / 13.x) requires a deterministic
+        # CuBLAS workspace configuration before GEMM kernels execute under
+        # torch.use_deterministic_algorithms(True).
+        os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
     random.seed(seed)
     torch.manual_seed(seed)
     if torch.cuda.is_available():
@@ -663,7 +686,7 @@ def load_training_contracts(
             raise ContractError(
                 "state_prior_scale > 0.0 requires state conditioning (state_size > 0)."
             )
-        if training_mode != STATE_CONDITIONED_MIX_MODE or allow_not_ready_gate1:
+        if training_mode != STATE_CONDITIONED_MIX_MODE:
             raise ContractError(
                 "state_prior_scale > 0.0 requires state_conditioned_mix mode, "
                 "a passing readiness report, and a verified dense ablation receipt."
@@ -1875,10 +1898,20 @@ def _restore_rng_state(state: Mapping[str, Any]) -> None:
     if python_state is None or not isinstance(torch_cpu_state, torch.Tensor):
         raise ContractError("Checkpoint RNG state is incomplete.")
     random.setstate(python_state)
-    torch.set_rng_state(torch_cpu_state.to(device="cpu"))
+    torch.set_rng_state(torch_cpu_state.to(device="cpu", dtype=torch.uint8))
     cuda_state = state.get("torch_cuda")
     if cuda_state is not None and torch.cuda.is_available():
-        torch.cuda.set_rng_state_all(cuda_state)
+        if not isinstance(cuda_state, Sequence) or not all(
+            isinstance(item, torch.Tensor) for item in cuda_state
+        ):
+            raise ContractError("Checkpoint CUDA RNG state is invalid.")
+        # load_checkpoint(..., map_location=device) moves checkpoint tensors
+        # onto the target CUDA device, whereas torch.cuda.set_rng_state_all
+        # requires CPU ByteTensors.
+        cpu_cuda_states = [
+            item.to(device="cpu", dtype=torch.uint8) for item in cuda_state
+        ]
+        torch.cuda.set_rng_state_all(cpu_cuda_states)
 
 
 def _runtime_contract() -> dict[str, str]:
@@ -2915,6 +2948,8 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--checkpoint-every",
+        "--save-every",
+        dest="checkpoint_every",
         type=int,
         default=PILOT.checkpoint_every,
     )

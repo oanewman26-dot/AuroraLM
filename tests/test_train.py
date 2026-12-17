@@ -1,9 +1,12 @@
 import hashlib
 import json
+import os
+import random
 import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
 
 import torch
 
@@ -36,8 +39,11 @@ from auroralm.train import (
     STATE_CONDITIONED_MIX_MODE,
     ContractError,
     DeterministicBatchSampler,
+    TrainingError,
     TrainingSettings,
     _build_parser,
+    _create_grad_scaler,
+    _restore_rng_state,
     build_packed_dataset,
     build_shuffled_state_indices,
     build_stateful_dataset,
@@ -47,8 +53,10 @@ from auroralm.train import (
     is_stateful_microstep,
     learning_rate_for_step,
     load_training_contracts,
+    resolve_amp,
     run_training,
     select_microstep_source,
+    set_reproducible_seed,
     should_drop_state_conditioning,
     validate_settings,
 )
@@ -1198,6 +1206,50 @@ class TestTrainingPipeline(unittest.TestCase):
             )
             self.assertGreater(routing_head_delta, 0.0)
 
+            # 8. Gate 1 NOT_READY override unlocks state_prior_scale > 0.0 only when
+            # Gate 2 is PASS AND a qualifying dense ablation receipt is supplied.
+            not_ready_report = json.loads(report_path.read_text(encoding="utf-8"))
+            not_ready_report["gate_1"]["status"] = "NOT_READY"
+            not_ready_report["decision"]["status"] = "BLOCKED"
+            not_ready_report["decision"]["state_conditioned_training_authorised"] = (
+                False
+            )
+            not_ready_report["decision"]["state_ablation_authorised"] = False
+            not_ready_path = root / "not_ready_for_moe.json"
+            _write_json(not_ready_path, not_ready_report)
+
+            with self.assertRaisesRegex(ContractError, "Gate 1 is not PASS"):
+                load_training_contracts(
+                    dataset_dir,
+                    tokenizer_dir,
+                    gated_moe_config,
+                    training_mode=STATE_CONDITIONED_MIX_MODE,
+                    readiness_report_path=not_ready_path,
+                    dense_ablation_receipt_path=dense_pilot_dir,
+                )
+            with self.assertRaisesRegex(
+                ContractError,
+                "requires a verified dense ablation receipt",
+            ):
+                load_training_contracts(
+                    dataset_dir,
+                    tokenizer_dir,
+                    gated_moe_config,
+                    training_mode=STATE_CONDITIONED_MIX_MODE,
+                    readiness_report_path=not_ready_path,
+                    allow_not_ready_gate1=True,
+                )
+            _, override_moe_contracts = load_training_contracts(
+                dataset_dir,
+                tokenizer_dir,
+                gated_moe_config,
+                training_mode=STATE_CONDITIONED_MIX_MODE,
+                readiness_report_path=not_ready_path,
+                dense_ablation_receipt_path=dense_pilot_dir,
+                allow_not_ready_gate1=True,
+            )
+            self.assertIsNotNone(override_moe_contracts.dense_ablation_receipt_sha256)
+
     def test_distill_mix_ratio_schedules_synthetic_rollouts_and_resumes_cleanly(
         self,
     ) -> None:
@@ -1480,6 +1532,97 @@ class TestTrainingPipeline(unittest.TestCase):
                 full_run["last_metrics"]["val_log_ppl"],
                 expected_full_ablation,
             )
+
+    def test_sm75_t4_selects_float16_amp_instead_of_emulated_bfloat16(self):
+        self.assertEqual(resolve_amp("auto", torch.device("cpu")), "none")
+        with self.assertRaisesRegex(TrainingError, "supported only on CUDA"):
+            resolve_amp("float16", torch.device("cpu"))
+
+        parsed = _build_parser().parse_args(
+            ["--run-dir", "runs/tmp", "--save-every", "500"]
+        )
+        self.assertEqual(parsed.checkpoint_every, 500)
+
+        def emulated_bf16(including_emulation: bool = True) -> bool:
+            return including_emulation
+
+        with (
+            patch("torch.cuda.is_available", return_value=True),
+            patch("torch.cuda.current_device", return_value=0),
+            patch("torch.cuda.get_device_capability", return_value=(7, 5)),
+            patch("torch.cuda.is_bf16_supported", side_effect=emulated_bf16),
+        ):
+            self.assertEqual(resolve_amp("auto", torch.device("cuda")), "float16")
+
+        # Even if a legacy signature ignores including_emulation and returns True,
+        # Turing sm_75 (major < 8) must still resolve to native Tensor-Core float16.
+        with (
+            patch("torch.cuda.is_available", return_value=True),
+            patch("torch.cuda.current_device", return_value=0),
+            patch("torch.cuda.get_device_capability", return_value=(7, 5)),
+            patch("torch.cuda.is_bf16_supported", return_value=True),
+        ):
+            self.assertEqual(resolve_amp("auto", torch.device("cuda:0")), "float16")
+
+        # Colab Pro A100 (Ampere sm_80) and L4 (Ada sm_89) select native bfloat16.
+        for capability in ((8, 0), (8, 9)):
+            with (
+                patch("torch.cuda.is_available", return_value=True),
+                patch("torch.cuda.current_device", return_value=0),
+                patch("torch.cuda.get_device_capability", return_value=capability),
+                patch("torch.cuda.is_bf16_supported", return_value=True),
+            ):
+                self.assertEqual(resolve_amp("auto", torch.device("cuda")), "bfloat16")
+
+        with patch("torch.amp.GradScaler") as mock_scaler:
+            _create_grad_scaler("float16")
+            mock_scaler.assert_called_once_with("cuda", enabled=True)
+        with patch("torch.amp.GradScaler") as mock_scaler:
+            _create_grad_scaler("bfloat16")
+            mock_scaler.assert_called_once_with("cuda", enabled=False)
+
+    def test_cuda13_deterministic_cublas_env_and_cuda_rng_restore(self):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("CUBLAS_WORKSPACE_CONFIG", None)
+            set_reproducible_seed(42, deterministic=True)
+            self.assertEqual(os.environ.get("CUBLAS_WORKSPACE_CONFIG"), ":4096:8")
+
+        with patch.dict(
+            os.environ,
+            {"CUBLAS_WORKSPACE_CONFIG": ":16:8"},
+            clear=False,
+        ):
+            set_reproducible_seed(42, deterministic=True)
+            self.assertEqual(os.environ.get("CUBLAS_WORKSPACE_CONFIG"), ":16:8")
+
+        captured_cuda_states: list[list[torch.Tensor]] = []
+        fake_cuda_rng = torch.tensor([1, 2, 3, 4], dtype=torch.int64)
+        with (
+            patch("torch.cuda.is_available", return_value=True),
+            patch(
+                "torch.cuda.set_rng_state_all",
+                side_effect=lambda states: captured_cuda_states.append(list(states)),
+            ),
+        ):
+            _restore_rng_state(
+                {
+                    "python": random.getstate(),
+                    "torch_cpu": torch.get_rng_state(),
+                    "torch_cuda": [fake_cuda_rng],
+                }
+            )
+            self.assertEqual(len(captured_cuda_states), 1)
+            self.assertEqual(captured_cuda_states[0][0].device.type, "cpu")
+            self.assertEqual(captured_cuda_states[0][0].dtype, torch.uint8)
+
+            with self.assertRaisesRegex(ContractError, "CUDA RNG state is invalid"):
+                _restore_rng_state(
+                    {
+                        "python": random.getstate(),
+                        "torch_cpu": torch.get_rng_state(),
+                        "torch_cuda": "invalid",
+                    }
+                )
 
 
 def _state_conditioned_row(

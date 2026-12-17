@@ -90,3 +90,57 @@ Total:                    65 passed
   80-turn recorded slice). Turn-specific state conditioning is not yet
   demonstrated at this budget, and state-influenced MoE routing
   (`state_prior_scale > 0`) remains unauthorised.
+
+## Verified development status — 2026-12-16
+
+- The automated test suite passes 213 tests across architecture, tokenizer,
+  dataset, sampler, training, inference, readiness-gate, activation-calibration,
+  MoE, Colab runner, shared-state-contract and repository-structure suites.
+- Stage G1 dense base pretraining (`16,000` steps at `32,768` tok/step on Google
+  Colab Pro NVIDIA Tesla T4, `sm_75`, CUDA `13.0`, native `float16` +
+  `GradScaler`) reached best validation perplexity at `step_00005000.pt`
+  (`pilot`: `val_loss = 4.3524`, `val_ppl = 77.67`; `control_pilot`:
+  `val_loss = 4.4250`, `val_ppl = 83.51`; `0` exact 16-word memorisation
+  matches across all six qualitative suites). Gate 1 completed blinded semantic
+  scoring as `NOT_READY` (candidate means `0.92`–`1.25` vs `2.5` threshold on
+  the `9.8M`-token general slice without code data) while Gate 2 remained `PASS`.
+- Under `--allow-not-ready-gate1`, Stage G2 replicated the two-arm
+  `state_conditioned_mix` ablation across three independent random seeds
+  (`20260728`, `20260729`, `20260730`; `4,000` steps from `step_00005000.pt`,
+  `--state-mix-ratio 0.30`, `--state-conditioning-dropout 0.30`,
+  `--full-eval-on-checkpoint` over all `1,327` validation stateful turns),
+  recorded in [STAGE_G2_ABLATION_REPORT.md](STAGE_G2_ABLATION_REPORT.md) and
+  [benchmarks/stage_g2_ablation_results.json](benchmarks/stage_g2_ablation_results.json).
+- All three `pilot` seeds achieved `correct_state < shuffled_state < no_state`
+  and `pilot(correct_state) < control_pilot` across the full `1,327`-turn
+  validation split (3-seed mean `val_log_ppl`: `correct_state = 2.124080`,
+  `shuffled_state = 2.132558`, `no_state = 2.142259`, `control_pilot = 2.133400`;
+  mean `correct - shuffled = -0.008478` nats, mean `correct - no_state =
+  -0.018180` nats, mean `correct - control = -0.009320` nats) without degrading
+  general validation perplexity (`76.94` vs `83.03` control), and all three
+  seeds passed `validate_dense_ablation_receipt` to authorise Stage G3
+  (`MOE_PILOT` 8-expert Top-2 state-prior routing ablation).
+
+## Verified development status — 2026-12-17
+
+- Stage G3 Sparse-MoE state-prior routing ablation (`MOE_PILOT`, `32,199,944`
+  parameters, `8` SwiGLU experts, Top-2 causal dispatch) completed all six
+  `6,000`-step runs (`36,000` total steps on Google Colab Pro Tesla T4, `sm_75`,
+  CUDA `13.0`, `float16` + `GradScaler`) across seeds `20260728`, `20260729`,
+  and `20260730`, comparing token-only routing (`--state-prior-scale 0.0`)
+  against receipt-gated state-prior routing (`--state-prior-scale 0.15`),
+  recorded in [STAGE_G3_MOE_ABLATION_REPORT.md](STAGE_G3_MOE_ABLATION_REPORT.md)
+  and [benchmarks/stage_g3_moe_ablation_results.json](benchmarks/stage_g3_moe_ablation_results.json).
+- All 36 MoE layers across all six runs converged without router collapse
+  (`mean_router_entropy` `1.963`–`1.979` vs `ln(8) = 2.079`, `min_layer_router_entropy`
+  `1.791`–`1.856`, expert load shares `8.0%`–`19.1%`), and `correct_state <
+  shuffled_state` held on `6/6` Sparse-MoE checkpoints (`-0.0037` to `-0.0118`
+  nats across all `1,327` validation turns).
+- Head-to-head `--state-prior-scale 0.15` beat `--state-prior-scale 0.0` on
+  `correct_state` across `3/3` seeds (`-0.000262`, `-0.000298`, `-0.000328`
+  nats; 3-seed mean `-0.000296` nats) and increased router entropy on `3/3`
+  seeds (`1.9695` → `1.9722`), but the from-scratch routing margin is too small
+  to authorise Stage G4 (`SMALL`, `~124M` parameters) prior to sparse upcycling
+  (`ExpertPool.copy_dense_weights_`) from a converged dense checkpoint and
+  expanding the `9.8M`-token general slice to `250M` general + Python-Edu tokens
+  to clear Gate 1 (`>= 2.5`) without `--allow-not-ready-gate1`.
