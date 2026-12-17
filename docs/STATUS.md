@@ -120,3 +120,27 @@ Total:                    65 passed
   general validation perplexity (`76.94` vs `83.03` control), and all three
   seeds passed `validate_dense_ablation_receipt` to authorise Stage G3
   (`MOE_PILOT` 8-expert Top-2 state-prior routing ablation).
+
+## Verified development status — 2026-12-17
+
+- Stage G3 Sparse-MoE state-prior routing ablation (`MOE_PILOT`, `32,199,944`
+  parameters, `8` SwiGLU experts, Top-2 causal dispatch) completed all six
+  `6,000`-step runs (`36,000` total steps on Google Colab Pro Tesla T4, `sm_75`,
+  CUDA `13.0`, `float16` + `GradScaler`) across seeds `20260728`, `20260729`,
+  and `20260730`, comparing token-only routing (`--state-prior-scale 0.0`)
+  against receipt-gated state-prior routing (`--state-prior-scale 0.15`),
+  recorded in [STAGE_G3_MOE_ABLATION_REPORT.md](STAGE_G3_MOE_ABLATION_REPORT.md)
+  and [benchmarks/stage_g3_moe_ablation_results.json](benchmarks/stage_g3_moe_ablation_results.json).
+- All 36 MoE layers across all six runs converged without router collapse
+  (`mean_router_entropy` `1.963`–`1.979` vs `ln(8) = 2.079`, `min_layer_router_entropy`
+  `1.791`–`1.856`, expert load shares `8.0%`–`19.1%`), and `correct_state <
+  shuffled_state` held on `6/6` Sparse-MoE checkpoints (`-0.0037` to `-0.0118`
+  nats across all `1,327` validation turns).
+- Head-to-head `--state-prior-scale 0.15` beat `--state-prior-scale 0.0` on
+  `correct_state` across `3/3` seeds (`-0.000262`, `-0.000298`, `-0.000328`
+  nats; 3-seed mean `-0.000296` nats) and increased router entropy on `3/3`
+  seeds (`1.9695` → `1.9722`), but the from-scratch routing margin is too small
+  to authorise Stage G4 (`SMALL`, `~124M` parameters) prior to sparse upcycling
+  (`ExpertPool.copy_dense_weights_`) from a converged dense checkpoint and
+  expanding the `9.8M`-token general slice to `250M` general + Python-Edu tokens
+  to clear Gate 1 (`>= 2.5`) without `--allow-not-ready-gate1`.

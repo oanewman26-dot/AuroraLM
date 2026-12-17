@@ -1,0 +1,301 @@
+{
+  "aggregate_3_seed_means": {
+    "evaluated_supervised_tokens": 22783,
+    "evaluated_turns": 1327,
+    "head_to_head_prior015_minus_prior0_correct_state": -0.0002957172774122145,
+    "head_to_head_prior015_minus_prior0_general_val_loss": -0.0008271342958230035,
+    "prior0": {
+      "delta_correct_minus_no_state_val_log_ppl": 0.0003042880192111556,
+      "delta_correct_minus_shuffled_state_val_log_ppl": -0.008344235421134124,
+      "general_val_loss": 5.074533436361807,
+      "general_val_ppl": 159.90396220498613,
+      "val_log_ppl": {
+        "correct_state": 2.2237783251534236,
+        "no_state": 2.2234740371342126,
+        "shuffled_state": 2.232122560574558
+      },
+      "val_routing": {
+        "expert_load_cv": 0.10811058173962556,
+        "mean_router_entropy": 1.9695455599627702,
+        "min_layer_router_entropy": 1.8158607671560878
+      }
+    },
+    "prior015": {
+      "delta_correct_minus_no_state_val_log_ppl": -0.00010698766188207061,
+      "delta_correct_minus_shuffled_state_val_log_ppl": -0.007426619815760797,
+      "general_val_loss": 5.073706302065984,
+      "general_val_ppl": 159.77057302565258,
+      "val_log_ppl": {
+        "correct_state": 2.2234826078760114,
+        "no_state": 2.2235895955378936,
+        "shuffled_state": 2.2309092276917723
+      },
+      "val_routing": {
+        "expert_load_cv": 0.10968295640233571,
+        "mean_router_entropy": 1.9722179151465722,
+        "min_layer_router_entropy": 1.8228928759241189
+      }
+    },
+    "seeds_where_correct_beats_shuffled": 6,
+    "seeds_where_prior015_beats_prior0_correct_state": 3,
+    "total_runs": 6,
+    "total_seeds": 3
+  },
+  "contracts": {
+    "activation_ceiling": 0.6755945865328331,
+    "base_git_commit": "404a275",
+    "calibration_manifest": "calibration/activation_calibration_v3.json",
+    "dataset_manifest_sha256": "a8855a12d62aebe3007346909d120971adecccabeb8af95e3ccc1f296f996bcc",
+    "dense_ablation_receipts_by_seed": {
+      "20260728": "b111ee68d22cfa25bd35d68e8c6909139b68db465982a968cea5a87d935eb810",
+      "20260729": "bac4c1b199cbab776962c14c86d566a3787b8ac3aec00111c1974fd885f669f6",
+      "20260730": "b98fc29a06ca4e9487bc55fc14c223d02e417556f34205674b50806224fa3b18"
+    },
+    "documents_sha256": "ed049f3c3c2635985b6a5f62bba23971a94aef707f8c899d371852d858e15470",
+    "gate_1_owner_override_flag": "--allow-not-ready-gate1",
+    "gate_1_status": "NOT_READY",
+    "gate_2_status": "PASS",
+    "state_schema_fingerprint": "d66d0993e77af71b3af245165c0f12acba1602b532619698464d35a0f7fd523a",
+    "state_schema_version": "aurora-state-171-effective/v4",
+    "stateful_turns_sha256": "3e596e5a5063519dd1b09e57bbe2d527920d74e3aac68c0daf75eb8d0815c34a",
+    "tokenizer_dir": "artifacts/aurora_bpe_8192_v1",
+    "tokenizer_fingerprint": "45cc10034fb48082d8c997c25a18a6d15f00f4b7335a231a1acdcf282030f14e"
+  },
+  "environment": {
+    "amp": "float16",
+    "compute_capability": "7.5",
+    "cublas_workspace_config": ":4096:8",
+    "cuda_version": "13.0",
+    "driver_version": "580.82.07",
+    "gpu": "NVIDIA Tesla T4 (16 GB)",
+    "grad_scaler_enabled": true,
+    "platform": "Google Colab Pro",
+    "torch_version": "2.14.1+cu130"
+  },
+  "experiment": "stage_g3_replicated_v4_sparse_moe_state_prior_routing_ablation",
+  "format_version": 1,
+  "generated_at": "2026-12-17T00:26:00Z",
+  "hyperparameters": {
+    "aux_loss_weight": 0.01,
+    "batch_size": 16,
+    "checkpoint_every": 250,
+    "context_length": 512,
+    "deterministic": true,
+    "eval_every": 250,
+    "expert_capacity_factor": 1.0,
+    "full_eval_on_checkpoint": true,
+    "gradient_accumulation": 2,
+    "gradient_clip": 1.0,
+    "initialization": "random_seed",
+    "max_lr": 0.00015,
+    "max_steps": 6000,
+    "min_lr": 1.5e-05,
+    "model_config": "moe_pilot",
+    "num_experts": 8,
+    "parameters": 32199944,
+    "router_z_loss_weight": 0.001,
+    "state_conditioning_dropout": 0.3,
+    "state_mix_ratio": 0.3,
+    "top_k_experts": 2,
+    "training_mode": "state_conditioned_mix",
+    "warmup_steps": 150,
+    "weight_decay": 0.1
+  },
+  "seeds": {
+    "20260728": {
+      "head_to_head_prior015_minus_prior0_correct_state": -0.00026174364148356943,
+      "prior0": {
+        "checkpoint": "step_00006000.pt",
+        "checkpoint_sha256": "04d2def2e3eba7f389a6b80014d55d09e0df621aa8586ff289bf154959635e24",
+        "completed_steps": 6000,
+        "delta_correct_minus_no": -0.0011928003667733833,
+        "delta_correct_minus_shuffled": -0.010751998697136944,
+        "general_val_loss": 5.0835241772600135,
+        "general_val_ppl": 161.34165176723138,
+        "state_prior_scale": 0.0,
+        "trajectory_milestones": [
+          {"correct": 4.324749, "gen_val": 7.14466, "no": 4.379283, "shuffled": 4.324706, "step": 250},
+          {"correct": 2.934231, "gen_val": 5.94357, "no": 2.988643, "shuffled": 2.934559, "step": 1000},
+          {"correct": 2.534048, "gen_val": 5.45361, "no": 2.556326, "shuffled": 2.536137, "step": 2000},
+          {"correct": 2.366085, "gen_val": 5.25878, "no": 2.387997, "shuffled": 2.372026, "step": 3000},
+          {"correct": 2.258119, "gen_val": 5.15806, "no": 2.286755, "shuffled": 2.266637, "step": 4000},
+          {"correct": 2.234809, "gen_val": 5.10574, "no": 2.242659, "shuffled": 2.243545, "step": 5000},
+          {"correct": 2.221194, "gen_val": 5.08352, "no": 2.222387, "shuffled": 2.231946, "step": 6000}
+        ],
+        "val_log_ppl": {
+          "correct_state": 2.2211941057834217,
+          "no_state": 2.222386906150195,
+          "shuffled_state": 2.2319461044805586
+        },
+        "val_routing": {
+          "expert_load_cv": 0.1030613023456225,
+          "expert_load_max_ratio": 0.18560066322961735,
+          "expert_load_min_ratio": 0.07981573855042079,
+          "mean_router_entropy": 1.9675263077192826,
+          "min_layer_router_entropy": 1.8037277096271873
+        }
+      },
+      "prior015": {
+        "checkpoint": "step_00006000.pt",
+        "checkpoint_sha256": "03bcf7fb1f69e38a33c3a3c73dd88fbea214e327e364785527a3eb52e248cc69",
+        "completed_steps": 6000,
+        "delta_correct_minus_no": -0.004261810644680786,
+        "delta_correct_minus_shuffled": -0.006806134683152276,
+        "general_val_loss": 5.080499049041551,
+        "general_val_ppl": 160.85431009084047,
+        "state_prior_scale": 0.15,
+        "trajectory_milestones": [
+          {"correct": 4.322831, "gen_val": 7.14618, "no": 4.379238, "shuffled": 4.322899, "step": 250},
+          {"correct": 2.938908, "gen_val": 5.94339, "no": 2.993598, "shuffled": 2.938688, "step": 1000},
+          {"correct": 2.534995, "gen_val": 5.4529, "no": 2.557669, "shuffled": 2.535749, "step": 2000},
+          {"correct": 2.364615, "gen_val": 5.25701, "no": 2.389769, "shuffled": 2.370665, "step": 3000},
+          {"correct": 2.261025, "gen_val": 5.15532, "no": 2.290492, "shuffled": 2.266765, "step": 4000},
+          {"correct": 2.238048, "gen_val": 5.10278, "no": 2.246055, "shuffled": 2.245881, "step": 5000},
+          {"correct": 2.220932, "gen_val": 5.0805, "no": 2.225194, "shuffled": 2.227738, "step": 6000}
+        ],
+        "val_log_ppl": {
+          "correct_state": 2.220932362141938,
+          "no_state": 2.225194172786619,
+          "shuffled_state": 2.2277384968250904
+        },
+        "val_routing": {
+          "expert_load_cv": 0.10366799833897865,
+          "expert_load_max_ratio": 0.18292848255521446,
+          "expert_load_min_ratio": 0.08866046260339687,
+          "mean_router_entropy": 1.970419323869579,
+          "min_layer_router_entropy": 1.816940377328121
+        }
+      }
+    },
+    "20260729": {
+      "head_to_head_prior015_minus_prior0_correct_state": -0.00029777804244801587,
+      "prior0": {
+        "checkpoint": "step_00006000.pt",
+        "checkpoint_sha256": "d00bff7902b53c52f392b583a39e7955f13b9375245eb41da450e4b0154f35ca",
+        "completed_steps": 6000,
+        "delta_correct_minus_no": 0.001371048212637227,
+        "delta_correct_minus_shuffled": -0.01023659932206833,
+        "general_val_loss": 5.062328344296866,
+        "general_val_ppl": 157.957868798852,
+        "state_prior_scale": 0.0,
+        "trajectory_milestones": [
+          {"correct": 4.320565, "gen_val": 7.14524, "no": 4.386874, "shuffled": 4.320379, "step": 250},
+          {"correct": 2.93715, "gen_val": 5.94264, "no": 2.974136, "shuffled": 2.937767, "step": 1000},
+          {"correct": 2.545748, "gen_val": 5.44655, "no": 2.572729, "shuffled": 2.547192, "step": 2000},
+          {"correct": 2.365499, "gen_val": 5.2496, "no": 2.385073, "shuffled": 2.37051, "step": 3000},
+          {"correct": 2.262905, "gen_val": 5.14019, "no": 2.291625, "shuffled": 2.270997, "step": 4000},
+          {"correct": 2.235085, "gen_val": 5.08712, "no": 2.242391, "shuffled": 2.242766, "step": 5000},
+          {"correct": 2.223647, "gen_val": 5.06233, "no": 2.222276, "shuffled": 2.233883, "step": 6000}
+        ],
+        "val_log_ppl": {
+          "correct_state": 2.2236468640275002,
+          "no_state": 2.222275815814863,
+          "shuffled_state": 2.2338834633495686
+        },
+        "val_routing": {
+          "expert_load_cv": 0.12271711848949914,
+          "expert_load_max_ratio": 0.1693030618557097,
+          "expert_load_min_ratio": 0.09076544471638741,
+          "mean_router_entropy": 1.9778869492389006,
+          "min_layer_router_entropy": 1.8523901630903243
+        }
+      },
+      "prior015": {
+        "checkpoint": "step_00006000.pt",
+        "checkpoint_sha256": "0999872a90ef8a556f768c99d4f99badca25d32bdc801629d49f10dfdc129a72",
+        "completed_steps": 6000,
+        "delta_correct_minus_no": 0.0005572756512579602,
+        "delta_correct_minus_shuffled": -0.0117878296824947,
+        "general_val_loss": 5.0623558708270355,
+        "general_val_ppl": 157.96221689073673,
+        "state_prior_scale": 0.15,
+        "trajectory_milestones": [
+          {"correct": 4.324918, "gen_val": 7.14568, "no": 4.39005, "shuffled": 4.32498, "step": 250},
+          {"correct": 2.939693, "gen_val": 5.94495, "no": 2.973911, "shuffled": 2.939766, "step": 1000},
+          {"correct": 2.54511, "gen_val": 5.44723, "no": 2.573775, "shuffled": 2.54756, "step": 2000},
+          {"correct": 2.36853, "gen_val": 5.2482, "no": 2.388796, "shuffled": 2.373565, "step": 3000},
+          {"correct": 2.263845, "gen_val": 5.14056, "no": 2.28999, "shuffled": 2.273273, "step": 4000},
+          {"correct": 2.236315, "gen_val": 5.0872, "no": 2.245626, "shuffled": 2.245308, "step": 5000},
+          {"correct": 2.223349, "gen_val": 5.06236, "no": 2.222792, "shuffled": 2.235137, "step": 6000}
+        ],
+        "val_log_ppl": {
+          "correct_state": 2.223349085985052,
+          "no_state": 2.2227918103337942,
+          "shuffled_state": 2.235136915667547
+        },
+        "val_routing": {
+          "expert_load_cv": 0.12633495954294463,
+          "expert_load_max_ratio": 0.18725943840111559,
+          "expert_load_min_ratio": 0.07987205804196146,
+          "mean_router_entropy": 1.9788458100427668,
+          "min_layer_router_entropy": 1.8558607063710286
+        }
+      }
+    },
+    "20260730": {
+      "head_to_head_prior015_minus_prior0_correct_state": -0.0003276301483050581,
+      "prior0": {
+        "checkpoint": "step_00006000.pt",
+        "checkpoint_sha256": "b60f2950c639c4c0dd2d1ba0b3921b7001e6dd785609a430c73c7da7a36d70a5",
+        "completed_steps": 6000,
+        "delta_correct_minus_no": 0.0007346162117696231,
+        "delta_correct_minus_shuffled": -0.004044108244197098,
+        "general_val_loss": 5.0777477875285415,
+        "general_val_ppl": 160.41236604887501,
+        "state_prior_scale": 0.0,
+        "trajectory_milestones": [
+          {"correct": 4.284426, "gen_val": 7.14311, "no": 4.362281, "shuffled": 4.28423, "step": 250},
+          {"correct": 2.939503, "gen_val": 5.93091, "no": 2.979523, "shuffled": 2.93933, "step": 1000},
+          {"correct": 2.552087, "gen_val": 5.44843, "no": 2.577584, "shuffled": 2.553684, "step": 2000},
+          {"correct": 2.368125, "gen_val": 5.25596, "no": 2.381846, "shuffled": 2.371411, "step": 3000},
+          {"correct": 2.273479, "gen_val": 5.15275, "no": 2.29345, "shuffled": 2.27696, "step": 4000},
+          {"correct": 2.242025, "gen_val": 5.10178, "no": 2.246974, "shuffled": 2.245839, "step": 5000},
+          {"correct": 2.226494, "gen_val": 5.07775, "no": 2.225759, "shuffled": 2.230538, "step": 6000}
+        ],
+        "val_log_ppl": {
+          "correct_state": 2.226494005649349,
+          "no_state": 2.2257593894375796,
+          "shuffled_state": 2.2305381138935463
+        },
+        "val_routing": {
+          "expert_load_cv": 0.09855332438375503,
+          "expert_load_max_ratio": 0.19138760722383422,
+          "expert_load_min_ratio": 0.09933663923639188,
+          "mean_router_entropy": 1.9632234229301275,
+          "min_layer_router_entropy": 1.7914644287507517
+        }
+      },
+      "prior015": {
+        "checkpoint": "step_00006000.pt",
+        "checkpoint_sha256": "eabca9e4b0f47de91b4742be7ad52c5cd1be99b091d5df41ab894607d8e391a8",
+        "completed_steps": 6000,
+        "delta_correct_minus_no": 0.003383572007776614,
+        "delta_correct_minus_shuffled": -0.0036858950816354152,
+        "general_val_loss": 5.0782639863293655,
+        "general_val_ppl": 160.49519209538056,
+        "state_prior_scale": 0.15,
+        "trajectory_milestones": [
+          {"correct": 4.283394, "gen_val": 7.14307, "no": 4.357894, "shuffled": 4.283263, "step": 250},
+          {"correct": 2.940515, "gen_val": 5.92984, "no": 2.976957, "shuffled": 2.941054, "step": 1000},
+          {"correct": 2.551075, "gen_val": 5.44881, "no": 2.574436, "shuffled": 2.550979, "step": 2000},
+          {"correct": 2.367699, "gen_val": 5.25636, "no": 2.3843, "shuffled": 2.36953, "step": 3000},
+          {"correct": 2.271252, "gen_val": 5.15252, "no": 2.293115, "shuffled": 2.273707, "step": 4000},
+          {"correct": 2.239157, "gen_val": 5.10225, "no": 2.242516, "shuffled": 2.244168, "step": 5000},
+          {"correct": 2.226166, "gen_val": 5.07826, "no": 2.222783, "shuffled": 2.229852, "step": 6000}
+        ],
+        "val_log_ppl": {
+          "correct_state": 2.226166375501044,
+          "no_state": 2.2227828034932675,
+          "shuffled_state": 2.2298522705826795
+        },
+        "val_routing": {
+          "expert_load_cv": 0.09904591132508385,
+          "expert_load_max_ratio": 0.1674967613916253,
+          "expert_load_min_ratio": 0.08767980842900484,
+          "mean_router_entropy": 1.9673886115273707,
+          "min_layer_router_entropy": 1.7958775440732069
+        }
+      }
+    }
+  }
+}
