@@ -1,6 +1,6 @@
 # AuroraLM
 
-[![CI](https://github.com/oanewman26-dot/LLM_Development/actions/workflows/ci.yml/badge.svg)](https://github.com/oanewman26-dot/LLM_Development/actions/workflows/ci.yml)
+[![CI](https://github.com/oanewman26-dot/AuroraLM/actions/workflows/ci.yml/badge.svg)](https://github.com/oanewman26-dot/AuroraLM/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 
 ## What it is
@@ -19,23 +19,28 @@ Aurora's memory, appraisal, values, world model and action controls remain
 outside the language model. AuroraLM is intended to be a replaceable voice
 component within that wider system, not the whole mind.
 
-> **Status:** research prototype. The public repository currently contains the
-> runnable transformer core, state contract, tokenizer and untrained sparse-MoE
-> implementations, with 65 automated model, data and training contract tests.
-> It does not ship a trained model or claim production readiness. See
-> [docs/STATUS.md](docs/STATUS.md) and
+> **Status:** research prototype. The public repository contains the runnable
+> dense (`PILOT` / `CONTROL_PILOT`) and 8-expert Top-2 Sparse-MoE (`MOE_PILOT`)
+> transformer core, the `aurora-state-171-effective/v4` state and 11-regulator
+> contract, frozen tokenizer and activation-calibration artefacts, the Google
+> Colab T4 GPU execution runner, 213 automated contract and policy tests, and
+> replicated 3-seed dense ([docs/STAGE_G2_ABLATION_REPORT.md](docs/STAGE_G2_ABLATION_REPORT.md))
+> and Sparse-MoE ([docs/STAGE_G3_MOE_ABLATION_REPORT.md](docs/STAGE_G3_MOE_ABLATION_REPORT.md))
+> ablation reports. It does not ship pretrained model weights or claim
+> production readiness. See [docs/STATUS.md](docs/STATUS.md) and
 > [research boundaries](docs/EXPERIMENTAL_PLAN.md#research-boundaries).
 
 ## Architecture overview
 
 ```mermaid
 flowchart LR
-    A["Aurora cognitive systems"] --> B["AuroraState171"]
-    R["11 optional regulators<br/>(currently zero-filled)"] --> C["StateEncoder"]
+    A["Aurora cognitive systems"] --> B["AuroraState171 (171-dim)"]
+    R["11 separate cognitive regulators<br/>(zero-filled when omitted)"] --> C["StateEncoder"]
     B --> C
     C --> D["16-dimensional state latent"]
+    C -. "bounded routing prior (MoE)" .-> F
     T["Token IDs"] --> E["Token embeddings"]
-    E --> F["6 transformer blocks"]
+    E --> F["6 transformer blocks<br/>(dense SwiGLU or 8x Top-2 MoE)"]
     D --> F
     F --> G["RMSNorm"]
     G --> H["Vocabulary logits"]
@@ -51,12 +56,13 @@ This gives the project two important experimental properties:
 2. `CONTROL_PILOT` uses the same base architecture with state conditioning
    disabled, providing a clean comparison model.
 
-The trained checkpoint and default `PILOT` path remain dense. Sparse MoE
-mechanics are available only when `num_experts > 0`; the state prior has zero
-routing influence until the state-material readiness gate is cleared.
-
-The PILOT model has 9,994,960 parameters; the full settings table is in
-[docs/PILOT_CONFIGURATION.md](docs/PILOT_CONFIGURATION.md).
+The default `PILOT` path is dense (`9,994,960` parameters; full settings in
+[docs/PILOT_CONFIGURATION.md](docs/PILOT_CONFIGURATION.md)). Sparse MoE
+mechanics (`MOE_PILOT`, `32,199,944` parameters across 8 SwiGLU experts with
+causal Top-2 dispatch) are active when `num_experts > 0`; positive state-prior
+routing (`state_prior_scale > 0`) is gated on both the two-gate readiness
+report and a verified dense ablation receipt proving `correct_state` beats
+`no_state` and `shuffled_state`.
 
 ### Why structured state instead of prompt text?
 
@@ -110,8 +116,8 @@ from v4 captures.
 ### 1. Clone and create an environment
 
 ```bash
-git clone https://github.com/oanewman26-dot/LLM_Development.git
-cd LLM_Development
+git clone https://github.com/oanewman26-dot/AuroraLM.git
+cd AuroraLM
 python -m venv .venv
 ```
 
@@ -247,44 +253,68 @@ automated agents are in [AGENTS.md](AGENTS.md).
 | `src/auroralm/feedforward.py` | SwiGLU feed-forward layer |
 | `src/auroralm/tokenizer.py` | Byte-level BPE training, loading and encoding CLI |
 | `src/auroralm/dataset.py` | Deterministic, privacy-conscious dataset preparation |
-| `src/auroralm/smollm_sampler.py` | Deterministic sampler for bounded public-corpus slices |
-| `src/auroralm/train.py` | Deterministic dense training for the PILOT stage |
-| `src/auroralm/inference.py` | Strict checkpoint loading and autoregressive generation |
+| `src/auroralm/smollm_sampler.py` | Deterministic sampler for bounded public-corpus and Python-Edu slices |
+| `src/auroralm/train.py` | Deterministic dense and Sparse-MoE trainer, conditioning dropout, receipt gates and resume-exact checkpointing |
+| `src/auroralm/inference.py` | Strict checkpoint loading, qualitative audit suites and hot-swappable loopback HTTP server |
 | `src/auroralm/readiness_gate.py` | Two-gate readiness audit before state-conditioned experiments |
 | `artifacts/aurora_bpe_8192_v1/` | Versioned tokenizer artefact |
+| `scripts/colab_runner.py` | Disconnect-resilient Google Colab T4/L4/A100 bootstrap, pre-flight, NVMe staging and resume runner |
 | `scripts/check_commit.py` | Commit-subject check used by CI and the commit hook |
 | `scripts/venv_hook.py` | Runs local git hook tools from `.venv` regardless of `PATH` |
-| `tests/` | Test suite, including the repository-structure and commit-policy checks |
+| `tests/` | 213-test suite covering architecture, contracts, training, MoE, Colab tooling and repository policy |
 | `tests/test_smoke.py` | Ten model and architecture checks |
 | `tests/test_tokenizer.py` | Nine tokenizer contract checks |
 | `tests/test_moe_router.py` | Six router checks |
 | `tests/test_experts.py` | Five sparse-dispatch checks |
 | `tests/test_moe_integration.py` | Six end-to-end MoE compatibility checks |
-| `docs/` | Status, PILOT configuration, experimental plan, roadmap and development notes; indexed in [docs/README.md](docs/README.md) |
+| `docs/` | Status, GPU schedule, ablation reports ([benchmarks/](docs/benchmarks/)), configuration and roadmap; indexed in [docs/README.md](docs/README.md) |
 
 ## Roadmap and status
 
-The current milestone and the dated verification record are in
-[docs/STATUS.md](docs/STATUS.md). The first single-seed v4 pilot ablation
-report (executed under an owner Gate 1 override; positive for state-presence
-domain conditioning, null for aligned-vs-shuffled turn differentiation at a
-5,000-step scratch budget) is in
-[docs/PILOT_ABLATION_REPORT.md](docs/PILOT_ABLATION_REPORT.md). The experimental
-plan and the research boundaries are in
-[docs/EXPERIMENTAL_PLAN.md](docs/EXPERIMENTAL_PLAN.md). The longer technical
-plan is available in
+The current milestone and dated verification record live in
+[docs/STATUS.md](docs/STATUS.md), and the four-stage Google Colab GPU runbook
+is in [docs/GPU_TRAINING_SCHEDULE.md](docs/GPU_TRAINING_SCHEDULE.md):
+
+- **Baseline CPU pilot ([docs/PILOT_ABLATION_REPORT.md](docs/PILOT_ABLATION_REPORT.md)):**
+  5,000-step single-seed from-scratch CPU check (`val_ppl ~380`, `0%`
+  conditioning dropout); identified the 1-bit state-presence shortcut with null
+  aligned-vs-shuffled turn differentiation (`+0.000056` nats).
+- **Stage G2 — replicated 3-seed GPU dense state-conditioning ablation
+  ([docs/STAGE_G2_ABLATION_REPORT.md](docs/STAGE_G2_ABLATION_REPORT.md)):**
+  initialised from converged Stage G1 Tesla T4 checkpoints (`step_00005000.pt`,
+  `val_ppl 77.67` vs `83.51` control) with `--state-conditioning-dropout 0.30`
+  and full `1,327`-turn checkpoint evaluations under `--allow-not-ready-gate1`
+  on the `9.8M`-token general base. All `3/3` seeds achieved
+  `correct_state < shuffled_state < no_state` and
+  `pilot(correct_state) < control_pilot` (`mean correct - shuffled = -0.008478`
+  nats, `mean correct - no_state = -0.018180` nats) without degrading general
+  validation perplexity (`76.94`), passing `validate_dense_ablation_receipt` on
+  all 3 seeds.
+- **Stage G3 — replicated 3-seed GPU Sparse-MoE state-prior routing ablation
+  ([docs/STAGE_G3_MOE_ABLATION_REPORT.md](docs/STAGE_G3_MOE_ABLATION_REPORT.md)):**
+  trained `MOE_PILOT` (`32,199,944` parameters, 8 experts, Top-2 causal
+  dispatch) for `6,000` steps across 3 seeds (`--state-prior-scale 0.0` vs
+  `0.15`). All 36 MoE layers converged with zero router collapse
+  (`mean_router_entropy` `1.963`–`1.979` vs `ln(8) = 2.079`), `correct_state <
+  shuffled_state` held on `6/6` runs, and `--state-prior-scale 0.15` edged out
+  `0.0` on `3/3` seeds (`mean -0.000296` nats from random initialisation).
+
+The experimental design and research boundaries are in
+[docs/EXPERIMENTAL_PLAN.md](docs/EXPERIMENTAL_PLAN.md), and the longer
+architectural roadmap is in
 [AuroraLM - State-Driven MoE Roadmap](./docs/AuroraLM%20-%20State-Driven%20MoE%20Roadmap.txt).
 
-Near-term public milestones:
+Next public milestones before Stage G4 (`SMALL`, `~124M` parameters, `2,048` context):
 
-- publish deterministic dataset preparation after privacy review;
-- publish dense training and inference contracts;
-- freeze a representative tokenizer artefact;
-- run controlled base-model training;
-- gather genuine state-aligned turns;
-- calibrate the state activation ceiling;
-- run no-state, correct-state and shuffled-state ablations;
-- train or evaluate MoE routing only after the readiness gates authorise it.
+- expand general pretraining from the `9.8M`-token slice to the `250M`-token
+  FineWeb-Edu + Cosmopedia-v2 + Python-Edu mixture so Stage G1 clears Gate 1
+  (`>= 2.5` blinded semantic threshold) without `--allow-not-ready-gate1`;
+- wire function-preserving dense-to-MoE sparse upcycling
+  (`ExpertPool.copy_dense_weights_`) into `auroralm.train --init-from` so
+  `MOE_PILOT` starts from a converged dense checkpoint rather than random
+  weights;
+- re-evaluate state-prior expert routing on upcycled `MOE_PILOT` checkpoints
+  and authorise Stage G4 scale-up only if routing gains strengthen materially.
 
 ## License and contact
 
