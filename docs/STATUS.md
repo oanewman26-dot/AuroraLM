@@ -144,3 +144,36 @@ Total:                    65 passed
   (`ExpertPool.copy_dense_weights_`) from a converged dense checkpoint and
   expanding the `9.8M`-token general slice to `250M` general + Python-Edu tokens
   to clear Gate 1 (`>= 2.5`) without `--allow-not-ready-gate1`.
+
+## Verified development status — 2026-12-22
+
+- Wired function-preserving dense-to-MoE sparse upcycling
+  (`AuroraLM.upcycle_from_dense_state_dict_` in `src/auroralm/NN.py` and
+  `--upcycle-dense-to-moe` in `src/auroralm/train.py` and
+  `scripts/colab_runner.py`); the automated test suite passes `217` tests across
+  all architecture, contract, training, MoE, Colab runner and policy suites.
+- Stage G3.5 upcycled Sparse-MoE routing ablation (`MOE_PILOT`, `32,199,944`
+  parameters, `8` SwiGLU experts, Top-2 causal dispatch) completed all six
+  `4,000`-step runs (`24,000` total steps on Google Colab Pro Tesla T4, `sm_75`,
+  CUDA `13.0`, `float16` + `GradScaler`) upcycled from Stage G1
+  `gpu_base_v4_pilot/step_00005000.pt` (`e519c923...`, `val_ppl = 77.67`) across
+  seeds `20260728`, `20260729`, and `20260730`, recorded in
+  [STAGE_G3_5_UPCYCLED_MOE_REPORT.md](STAGE_G3_5_UPCYCLED_MOE_REPORT.md) and
+  [benchmarks/stage_g3_5_upcycled_moe_results.json](benchmarks/stage_g3_5_upcycled_moe_results.json).
+- Upcycled `MOE_PILOT` lowered 3-seed mean `correct_state` validation
+  log-perplexity to `2.022017` (`7.554` ppl, `--state-prior-scale 0.0`) and
+  `2.022439` (`7.557` ppl, `--state-prior-scale 0.15`), improving by `-0.201`
+  nats (`-18.2%` ppl) over `6,000`-step from-scratch Stage G3 MoE and by
+  `-0.102` nats (`-9.7%` ppl) over `4,000`-step pretrained dense Stage G2
+  `PILOT` (`2.124080`, `8.365` ppl) while preserving general validation
+  perplexity (`77.38`–`77.43` vs `77.67` base) with `0` collapsed MoE layers
+  (`mean_router_entropy` `2.0655`–`2.0658`, `expert_load_cv` `0.093`–`0.123`).
+- Turn-specific `correct_state < shuffled_state` separation widened by `+73%`
+  over dense `PILOT` across `6/6` runs (3-seed mean `-0.014705` nats on `0.0`
+  and `-0.013944` nats on `0.15` vs `-0.008478` nats dense), while additive
+  sequence-uniform `--state-prior-scale 0.15` showed no gain over `0.0` on
+  `correct_state` (`+0.000422` nats mean, `1/3` seeds) because pre-router
+  `ffn_cond` AdaLN already modulates hidden states with `state_latent` before
+  `MoERouter` executes. Expanding the `9.8M`-token general slice to `250M`
+  general + Python-Edu tokens remains required to clear Readiness Gate 1
+  (`>= 2.5`) without `--allow-not-ready-gate1` before Stage G4 (`SMALL`).

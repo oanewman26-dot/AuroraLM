@@ -21,11 +21,13 @@ component within that wider system, not the whole mind.
 
 > **Status:** research prototype. The public repository contains the runnable
 > dense (`PILOT` / `CONTROL_PILOT`) and 8-expert Top-2 Sparse-MoE (`MOE_PILOT`)
-> transformer core, the `aurora-state-171-effective/v4` state and 11-regulator
-> contract, frozen tokenizer and activation-calibration artefacts, the Google
-> Colab T4 GPU execution runner, 213 automated contract and policy tests, and
-> replicated 3-seed dense ([docs/STAGE_G2_ABLATION_REPORT.md](docs/STAGE_G2_ABLATION_REPORT.md))
-> and Sparse-MoE ([docs/STAGE_G3_MOE_ABLATION_REPORT.md](docs/STAGE_G3_MOE_ABLATION_REPORT.md))
+> transformer core with function-preserving dense-to-MoE sparse upcycling, the
+> `aurora-state-171-effective/v4` state and 11-regulator contract, frozen
+> tokenizer and activation-calibration artefacts, the Google Colab T4 GPU
+> execution runner, 217 automated contract and policy tests, and replicated
+> 3-seed dense ([docs/STAGE_G2_ABLATION_REPORT.md](docs/STAGE_G2_ABLATION_REPORT.md)),
+> from-scratch Sparse-MoE ([docs/STAGE_G3_MOE_ABLATION_REPORT.md](docs/STAGE_G3_MOE_ABLATION_REPORT.md)),
+> and upcycled Sparse-MoE ([docs/STAGE_G3_5_UPCYCLED_MOE_REPORT.md](docs/STAGE_G3_5_UPCYCLED_MOE_REPORT.md))
 > ablation reports. It does not ship pretrained model weights or claim
 > production readiness. See [docs/STATUS.md](docs/STATUS.md) and
 > [research boundaries](docs/EXPERIMENTAL_PLAN.md#research-boundaries).
@@ -254,19 +256,19 @@ automated agents are in [AGENTS.md](AGENTS.md).
 | `src/auroralm/tokenizer.py` | Byte-level BPE training, loading and encoding CLI |
 | `src/auroralm/dataset.py` | Deterministic, privacy-conscious dataset preparation |
 | `src/auroralm/smollm_sampler.py` | Deterministic sampler for bounded public-corpus and Python-Edu slices |
-| `src/auroralm/train.py` | Deterministic dense and Sparse-MoE trainer, conditioning dropout, receipt gates and resume-exact checkpointing |
+| `src/auroralm/train.py` | Deterministic dense and Sparse-MoE trainer, dense-to-MoE sparse upcycling, conditioning dropout, receipt gates and resume-exact checkpointing |
 | `src/auroralm/inference.py` | Strict checkpoint loading, qualitative audit suites and hot-swappable loopback HTTP server |
 | `src/auroralm/readiness_gate.py` | Two-gate readiness audit before state-conditioned experiments |
 | `artifacts/aurora_bpe_8192_v1/` | Versioned tokenizer artefact |
 | `scripts/colab_runner.py` | Disconnect-resilient Google Colab T4/L4/A100 bootstrap, pre-flight, NVMe staging and resume runner |
 | `scripts/check_commit.py` | Commit-subject check used by CI and the commit hook |
 | `scripts/venv_hook.py` | Runs local git hook tools from `.venv` regardless of `PATH` |
-| `tests/` | 213-test suite covering architecture, contracts, training, MoE, Colab tooling and repository policy |
+| `tests/` | 217-test suite covering architecture, contracts, training, MoE, Colab tooling and repository policy |
 | `tests/test_smoke.py` | Ten model and architecture checks |
 | `tests/test_tokenizer.py` | Nine tokenizer contract checks |
 | `tests/test_moe_router.py` | Six router checks |
 | `tests/test_experts.py` | Five sparse-dispatch checks |
-| `tests/test_moe_integration.py` | Six end-to-end MoE compatibility checks |
+| `tests/test_moe_integration.py` | Eight end-to-end MoE and sparse-upcycling compatibility checks |
 | `docs/` | Status, GPU schedule, ablation reports ([benchmarks/](docs/benchmarks/)), configuration and roadmap; indexed in [docs/README.md](docs/README.md) |
 
 ## Roadmap and status
@@ -293,11 +295,23 @@ is in [docs/GPU_TRAINING_SCHEDULE.md](docs/GPU_TRAINING_SCHEDULE.md):
 - **Stage G3 — replicated 3-seed GPU Sparse-MoE state-prior routing ablation
   ([docs/STAGE_G3_MOE_ABLATION_REPORT.md](docs/STAGE_G3_MOE_ABLATION_REPORT.md)):**
   trained `MOE_PILOT` (`32,199,944` parameters, 8 experts, Top-2 causal
-  dispatch) for `6,000` steps across 3 seeds (`--state-prior-scale 0.0` vs
-  `0.15`). All 36 MoE layers converged with zero router collapse
-  (`mean_router_entropy` `1.963`–`1.979` vs `ln(8) = 2.079`), `correct_state <
-  shuffled_state` held on `6/6` runs, and `--state-prior-scale 0.15` edged out
-  `0.0` on `3/3` seeds (`mean -0.000296` nats from random initialisation).
+  dispatch) from random initialisation for `6,000` steps across 3 seeds
+  (`--state-prior-scale 0.0` vs `0.15`). All 36 MoE layers converged with zero
+  router collapse (`mean_router_entropy` `1.963`–`1.979` vs `ln(8) = 2.079`),
+  `correct_state < shuffled_state` held on `6/6` runs, and `--state-prior-scale
+  0.15` edged out `0.0` on `3/3` seeds (`mean -0.000296` nats).
+- **Stage G3.5 — replicated 3-seed GPU dense-to-MoE sparse-upcycled routing
+  ablation ([docs/STAGE_G3_5_UPCYCLED_MOE_REPORT.md](docs/STAGE_G3_5_UPCYCLED_MOE_REPORT.md)):**
+  upcycled `MOE_PILOT` directly from Stage G1 `step_00005000.pt` (`val_ppl
+  77.67`) via `--upcycle-dense-to-moe` for `4,000` steps across 3 seeds.
+  Sparse upcycling cut `correct_state` validation log-perplexity to `2.0220`
+  (`7.554` ppl) — beating from-scratch Stage G3 MoE by `-0.201` nats (`-18.2%`
+  ppl) and pretrained dense Stage G2 `PILOT` by `-0.102` nats (`-9.7%` ppl)
+  while preserving general fluency (`val_ppl 77.38`) and widening turn-specific
+  `correct_state < shuffled_state` separation by `+73%` (`mean -0.0147` nats
+  across `6/6` runs), whereas additive sequence-uniform `state_prior_scale=0.15`
+  was null versus `0.0` (`+0.000422` nats mean) on top of pre-router AdaLN
+  conditioning.
 
 The experimental design and research boundaries are in
 [docs/EXPERIMENTAL_PLAN.md](docs/EXPERIMENTAL_PLAN.md), and the longer
@@ -309,12 +323,8 @@ Next public milestones before Stage G4 (`SMALL`, `~124M` parameters, `2,048` con
 - expand general pretraining from the `9.8M`-token slice to the `250M`-token
   FineWeb-Edu + Cosmopedia-v2 + Python-Edu mixture so Stage G1 clears Gate 1
   (`>= 2.5` blinded semantic threshold) without `--allow-not-ready-gate1`;
-- wire function-preserving dense-to-MoE sparse upcycling
-  (`ExpertPool.copy_dense_weights_`) into `auroralm.train --init-from` so
-  `MOE_PILOT` starts from a converged dense checkpoint rather than random
-  weights;
-- re-evaluate state-prior expert routing on upcycled `MOE_PILOT` checkpoints
-  and authorise Stage G4 scale-up only if routing gains strengthen materially.
+- replicate dense Stage G2 and sparse-upcycled Stage G3.5 on the Gate-1-cleared
+  `250M`-token base before authorising Stage G4 (`SMALL`) scale-up.
 
 ## License and contact
 
