@@ -147,6 +147,29 @@ def _safe_subset(mapping: Any, fields: Sequence[str]) -> dict[str, Any]:
 
 
 CAPTURE_REGULATORS_KEY = "cognitive_regulators"
+ALLOWED_STATEFUL_EVENT_KEYS = (
+    "dominant_emotion",
+    "memory_writes",
+    "curiosity_triggered",
+)
+PREBUILT_STATEFUL_KEYS = frozenset(
+    {
+        "format_version",
+        "record_id",
+        "split",
+        "source",
+        "session_id",
+        "turn",
+        "timestamp",
+        "input_text",
+        "output_text",
+        "expressed",
+        "alignment_quality",
+        "aurora_state",
+        "regulators",
+        "events",
+    }
+)
 
 
 def _validate_regulators(value: Any, *, location: str) -> dict[str, float]:
@@ -514,6 +537,173 @@ def extract_stateful_sessions(
     return records, sources
 
 
+def _validate_prebuilt_stateful_record(
+    record: Any,
+    *,
+    filename: str,
+    line_number: int,
+) -> dict[str, Any]:
+    location = f"{filename}:{line_number}"
+    if not isinstance(record, Mapping):
+        raise DatasetError(f"{location} is not a JSON object")
+    if set(record) != PREBUILT_STATEFUL_KEYS:
+        missing = sorted(PREBUILT_STATEFUL_KEYS - set(record))
+        unexpected = sorted(set(record) - PREBUILT_STATEFUL_KEYS)
+        raise DatasetError(
+            f"{location} prebuilt stateful record keys violate allowlist: "
+            f"missing={missing}, unexpected={unexpected}"
+        )
+    if record.get("format_version") != DATASET_FORMAT_VERSION:
+        raise DatasetError(f"{location} unsupported stateful format_version")
+
+    record_id = record.get("record_id")
+    if not isinstance(record_id, str) or not record_id.startswith("stateful-turn-"):
+        raise DatasetError(f"{location} has invalid stateful record_id")
+
+    split = record.get("split")
+    if split not in {"train", "validation"}:
+        raise DatasetError(f"{location} split must be 'train' or 'validation'")
+
+    if record.get("alignment_quality") != "exact_turn_capture":
+        raise DatasetError(f"{location} alignment_quality must be 'exact_turn_capture'")
+
+    raw_source = record.get("source")
+    source = clean_text(raw_source)
+    if not isinstance(raw_source, str) or not source or raw_source != source:
+        raise DatasetError(f"{location} has invalid source")
+    if source == SYNTHETIC_ROLLOUT_SOURCE:
+        raise DatasetError(
+            f"{location} synthetic rollout source cannot enter stateful_turns.jsonl"
+        )
+
+    raw_session_id = record.get("session_id")
+    session_id = clean_text(raw_session_id)
+    if (
+        not isinstance(raw_session_id, str)
+        or not session_id
+        or raw_session_id != session_id
+    ):
+        raise DatasetError(f"{location} has invalid session_id")
+
+    turn_number = record.get("turn")
+    if isinstance(turn_number, bool) or not isinstance(turn_number, int):
+        raise DatasetError(f"{location} turn must be an integer")
+
+    raw_input = record.get("input_text")
+    input_text = clean_text(raw_input)
+    if not isinstance(raw_input, str) or not input_text or raw_input != input_text:
+        raise DatasetError(f"{location} has invalid or uncleaned input_text")
+
+    raw_output = record.get("output_text")
+    if raw_output is not None and not isinstance(raw_output, str):
+        raise DatasetError(f"{location} output_text must be a string or null")
+    output_text = clean_text(raw_output) if raw_output is not None else None
+    if raw_output is not None and (not output_text or raw_output != output_text):
+        raise DatasetError(f"{location} has invalid or uncleaned output_text")
+
+    expressed = record.get("expressed")
+    if not isinstance(expressed, bool) or expressed != (output_text is not None):
+        raise DatasetError(f"{location} expressed/output_text disagree")
+
+    state_record = record.get("aurora_state")
+    if not isinstance(state_record, Mapping):
+        raise DatasetError(f"{location} has no Aurora state record")
+    try:
+        state = AuroraState171.from_record(state_record)
+        state.normalised_values(
+            activation_ceiling=ACTIVATION_CEILING,
+            clip=False,
+        )
+    except (TypeError, ValueError) as exc:
+        raise DatasetError(
+            f"{location} violates Aurora state or calibration contract: {exc}"
+        ) from exc
+    if state.source != STATE_SOURCE:
+        raise DatasetError(
+            f"{location} state source must be {STATE_SOURCE!r}, got {state.source!r}"
+        )
+
+    timestamp = record.get("timestamp")
+    if not isinstance(timestamp, str) or timestamp != state.captured_at:
+        raise DatasetError(
+            f"{location} turn timestamp does not match state.captured_at"
+        )
+
+    regulators = _validate_regulators(
+        record.get("regulators"),
+        location=location,
+    )
+    raw_events = record.get("events")
+    if not isinstance(raw_events, Mapping) or not (
+        set(raw_events) <= set(ALLOWED_STATEFUL_EVENT_KEYS)
+    ):
+        raise DatasetError(f"{location} events violate allowlist")
+    events = _safe_subset(raw_events, ALLOWED_STATEFUL_EVENT_KEYS)
+
+    return {
+        "format_version": DATASET_FORMAT_VERSION,
+        "record_id": record_id,
+        "split": split,
+        "source": source,
+        "session_id": session_id,
+        "turn": turn_number,
+        "timestamp": timestamp,
+        "input_text": input_text,
+        "output_text": output_text,
+        "expressed": expressed,
+        "alignment_quality": "exact_turn_capture",
+        "aurora_state": state.to_record(),
+        "regulators": regulators,
+        "events": events,
+    }
+
+
+def extract_prebuilt_stateful_turns(
+    prebuilt_path: Path | None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    if prebuilt_path is None:
+        return [], []
+    if not prebuilt_path.is_file():
+        raise DatasetError(f"Prebuilt stateful turns file not found: {prebuilt_path}")
+
+    records: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    try:
+        lines = prebuilt_path.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError) as exc:
+        raise DatasetError(
+            f"Could not read UTF-8 prebuilt stateful turns file {prebuilt_path.name}"
+        ) from exc
+
+    for line_number, line in enumerate(lines, start=1):
+        if not line.strip():
+            continue
+        try:
+            raw_record = json.loads(line)
+        except json.JSONDecodeError as exc:
+            raise DatasetError(
+                f"{prebuilt_path.name}:{line_number} is invalid JSON"
+            ) from exc
+        validated = _validate_prebuilt_stateful_record(
+            raw_record,
+            filename=prebuilt_path.name,
+            line_number=line_number,
+        )
+        if validated["record_id"] in seen_ids:
+            raise DatasetError(
+                f"Duplicate stateful turn identity in {prebuilt_path.name}:{line_number}"
+            )
+        seen_ids.add(validated["record_id"])
+        records.append(validated)
+
+    if not records:
+        raise DatasetError(
+            f"Prebuilt stateful turns file contains no records: {prebuilt_path.name}"
+        )
+    records.sort(key=lambda row: (row["session_id"], row["turn"], row["record_id"]))
+    return records, [_source_descriptor(prebuilt_path, "prebuilt_stateful_turns_jsonl")]
+
+
 def _validate_synthetic_rollout_record(
     record: Any,
     *,
@@ -809,6 +999,7 @@ def prepare_dataset(
     journal_path: Path | None = None,
     memories_path: Path | None = None,
     sessions_dir: Path | None = None,
+    prebuilt_stateful_turns_path: Path | None = None,
     general_text_paths: Sequence[Path] = (),
     code_jsonl_paths: Sequence[Path] = (),
     synthetic_rollout_paths: Sequence[Path] = (),
@@ -817,10 +1008,15 @@ def prepare_dataset(
     min_chars: int = DEFAULT_MIN_CHARS,
 ) -> dict[str, Any]:
     """Load approved sources and return records plus a text-free audit summary."""
+    if sessions_dir is not None and prebuilt_stateful_turns_path is not None:
+        raise DatasetError(
+            "Cannot combine sessions_dir and prebuilt_stateful_turns_path"
+        )
     if (
         journal_path is None
         and memories_path is None
         and sessions_dir is None
+        and prebuilt_stateful_turns_path is None
         and not general_text_paths
         and not code_jsonl_paths
         and not synthetic_rollout_paths
@@ -860,11 +1056,16 @@ def prepare_dataset(
 
     sources.extend(extract_general_text(general_text_paths, documents))
     sources.extend(extract_code_jsonl(code_jsonl_paths, documents))
-    stateful_turns, session_sources = extract_stateful_sessions(
-        sessions_dir,
-        seed=seed,
-        validation_fraction=validation_fraction,
-    )
+    if prebuilt_stateful_turns_path is not None:
+        stateful_turns, session_sources = extract_prebuilt_stateful_turns(
+            prebuilt_stateful_turns_path
+        )
+    else:
+        stateful_turns, session_sources = extract_stateful_sessions(
+            sessions_dir,
+            seed=seed,
+            validation_fraction=validation_fraction,
+        )
     sources.extend(session_sources)
     synthetic_rollouts, rollout_sources = extract_synthetic_rollouts(
         synthetic_rollout_paths,
@@ -941,25 +1142,32 @@ def write_dataset(
             f"Output already exists ({names}); pass --overwrite explicitly"
         )
 
-    documents_bytes = _jsonl_bytes(prepared["documents"])
-    legacy_bytes = _jsonl_bytes(prepared["legacy_turns"])
-    stateful_bytes = _jsonl_bytes(prepared["stateful_turns"])
-    synthetic_bytes = _jsonl_bytes(prepared.get("synthetic_rollouts", ()))
-    tokenizer_bytes = (
-        "\n".join(prepared["tokenizer_texts"]) + "\n"
-        if prepared["tokenizer_texts"]
-        else ""
-    ).encode("utf-8")
-
-    payloads = {
-        "documents.jsonl": documents_bytes,
-        "legacy_turns.jsonl": legacy_bytes,
-        "stateful_turns.jsonl": stateful_bytes,
-        SYNTHETIC_ROLLOUTS_FILENAME: synthetic_bytes,
-        "tokenizer_corpus.txt": tokenizer_bytes,
-    }
-    for name, payload in payloads.items():
+    output_descriptors: dict[str, dict[str, Any]] = {}
+    payload_builders = (
+        ("documents.jsonl", lambda: _jsonl_bytes(prepared["documents"])),
+        ("legacy_turns.jsonl", lambda: _jsonl_bytes(prepared["legacy_turns"])),
+        ("stateful_turns.jsonl", lambda: _jsonl_bytes(prepared["stateful_turns"])),
+        (
+            SYNTHETIC_ROLLOUTS_FILENAME,
+            lambda: _jsonl_bytes(prepared.get("synthetic_rollouts", ())),
+        ),
+        (
+            "tokenizer_corpus.txt",
+            lambda: (
+                "\n".join(prepared["tokenizer_texts"]) + "\n"
+                if prepared["tokenizer_texts"]
+                else ""
+            ).encode("utf-8"),
+        ),
+    )
+    for name, build_payload in payload_builders:
+        payload = build_payload()
         _atomic_write(targets[name], payload)
+        output_descriptors[name] = {
+            "bytes": len(payload),
+            "sha256": _sha256_bytes(payload),
+        }
+        del payload
 
     manifest = {
         "dataset_format_version": DATASET_FORMAT_VERSION,
@@ -998,13 +1206,7 @@ def write_dataset(
                 "stateful_turns.jsonl or counted toward readiness Gate 2"
             ),
         },
-        "outputs": {
-            name: {
-                "bytes": len(payload),
-                "sha256": _sha256_bytes(payload),
-            }
-            for name, payload in payloads.items()
-        },
+        "outputs": output_descriptors,
     }
     manifest_bytes = (
         json.dumps(
@@ -1024,6 +1226,15 @@ def _add_source_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--journal", type=Path)
     parser.add_argument("--memories", type=Path)
     parser.add_argument("--sessions-dir", type=Path)
+    parser.add_argument(
+        "--prebuilt-stateful-turns",
+        type=Path,
+        help=(
+            "Reuse a previously built and allowlist-verified stateful_turns.jsonl "
+            "without re-reading raw session logs (mutually exclusive with "
+            "--sessions-dir)."
+        ),
+    )
     parser.add_argument(
         "--general-text",
         type=Path,
@@ -1085,6 +1296,7 @@ def _prepare_from_args(args: argparse.Namespace) -> dict[str, Any]:
         journal_path=args.journal,
         memories_path=args.memories,
         sessions_dir=args.sessions_dir,
+        prebuilt_stateful_turns_path=args.prebuilt_stateful_turns,
         general_text_paths=args.general_text,
         code_jsonl_paths=args.code_jsonl,
         synthetic_rollout_paths=args.synthetic_rollouts,
