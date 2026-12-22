@@ -428,25 +428,35 @@ done
   dropout, halt MoE/scale-up compute and test token-level cross-attention state
   injection vs block-level AdaLN.
 
-## 7. Stage G3 — sparse-MoE state-prior routing ablation (`MOE_PILOT`, T4 16 GB)
+## 7. Stage G3 / G3.5 — sparse-MoE routing ablation (`MOE_PILOT`, dense-to-MoE sparse upcycling, T4 16 GB)
 
 Executed only after Stage G2 produces a verified `--dense-ablation-receipt`.
-Uses `--batch-size 16 --gradient-accumulation 2` (`32` effective sequences) so
-all `8` experts (`top_k=2`) fit comfortably within T4's `16 GB` FP16 VRAM with
-`--save-every 250`:
+Prefer **Stage G3.5 function-preserving sparse upcycling** (`--init-from
+<converged_dense_checkpoint> --upcycle-dense-to-moe`, `4,000` steps) over
+from-scratch `MOE_PILOT` initialisation (`6,000` steps): cloning the converged
+Stage G1 dense SwiGLU weights into all `8` experts preserves step-0 fluency
+while `MoERouter.token_router` breaks symmetry automatically on step `1` (see
+[STAGE_G3_5_UPCYCLED_MOE_REPORT.md](STAGE_G3_5_UPCYCLED_MOE_REPORT.md)). Uses
+`--batch-size 16 --gradient-accumulation 2` (`32` effective sequences) so all
+`8` experts (`top_k=2`) fit comfortably within T4's `16 GB` FP16 VRAM with
+`--save-every 250` (`scripts/colab_runner.py train` strips both `--init-from`
+and `--upcycle-dense-to-moe` automatically when transitioning an interrupted run
+to `--resume latest`):
 
-### Option A — Automated start-or-resume loop (`scripts/colab_runner.py train`)
+### Option A — Automated start-or-resume loop (`scripts/colab_runner.py train`, upcycled)
 
 ```bash
 DRIVE_RUNS=/content/drive/MyDrive/AuroraLM_runs
 for SEED in 20260728 20260729 20260730; do
-  # Arm M0: token-only routing control
+  # Arm U0: upcycled token-only routing (pre-router AdaLN active)
   python3 scripts/colab_runner.py train \
-    --run-dir "${DRIVE_RUNS}/gpu_moe_v4_prior0_s${SEED}" \
-    --max-steps 6000 \
+    --run-dir "${DRIVE_RUNS}/gpu_moe_upcycled_v4_prior0_s${SEED}" \
+    --max-steps 4000 \
     -- \
     --dataset-dir /content/data/pilot_gpu_ablation_v4 \
     --tokenizer-dir artifacts/aurora_bpe_8192_v1 \
+    --init-from "${DRIVE_RUNS}/gpu_base_v4_pilot" \
+    --upcycle-dense-to-moe \
     --model-config moe_pilot \
     --state-prior-scale 0.0 \
     --training-mode state_conditioned_mix \
@@ -465,13 +475,15 @@ for SEED in 20260728 20260729 20260730; do
     --device cuda \
     --amp auto
 
-  # Arm M1: state-prior routing (gated on passing Stage G2 receipt)
+  # Arm U1: upcycled state-prior routing (gated on passing Stage G2 receipt)
   python3 scripts/colab_runner.py train \
-    --run-dir "${DRIVE_RUNS}/gpu_moe_v4_prior015_s${SEED}" \
-    --max-steps 6000 \
+    --run-dir "${DRIVE_RUNS}/gpu_moe_upcycled_v4_prior015_s${SEED}" \
+    --max-steps 4000 \
     -- \
     --dataset-dir /content/data/pilot_gpu_ablation_v4 \
     --tokenizer-dir artifacts/aurora_bpe_8192_v1 \
+    --init-from "${DRIVE_RUNS}/gpu_base_v4_pilot" \
+    --upcycle-dense-to-moe \
     --model-config moe_pilot \
     --state-prior-scale 0.15 \
     --dense-ablation-receipt "${DRIVE_RUNS}/gpu_ablation_v4_pilot_s${SEED}" \
@@ -495,14 +507,16 @@ done
 
 ### Option B — Explicit `auroralm.train` start vs resume CLI commands
 
-- **Start (Arm M1, seed `20260728`):**
+- **Start (Arm U1, seed `20260728`):**
 
   ```bash
   DRIVE_RUNS=/content/drive/MyDrive/AuroraLM_runs
   python3 -m auroralm.train \
     --dataset-dir /content/data/pilot_gpu_ablation_v4 \
     --tokenizer-dir artifacts/aurora_bpe_8192_v1 \
-    --run-dir "${DRIVE_RUNS}/gpu_moe_v4_prior015_s20260728" \
+    --run-dir "${DRIVE_RUNS}/gpu_moe_upcycled_v4_prior015_s20260728" \
+    --init-from "${DRIVE_RUNS}/gpu_base_v4_pilot" \
+    --upcycle-dense-to-moe \
     --model-config moe_pilot \
     --state-prior-scale 0.15 \
     --dense-ablation-receipt "${DRIVE_RUNS}/gpu_ablation_v4_pilot_s20260728" \
@@ -510,7 +524,7 @@ done
     --state-mix-ratio 0.30 \
     --state-conditioning-dropout 0.30 \
     --readiness-report "${DRIVE_RUNS}/gpu_base_v4_pilot/readiness_audit_v4.json" \
-    --max-steps 6000 \
+    --max-steps 4000 \
     --batch-size 16 \
     --gradient-accumulation 2 \
     --max-lr 1.5e-4 \
@@ -524,8 +538,9 @@ done
     --amp auto
   ```
 
-- **Resume after disconnect:** run the identical `python3 -m auroralm.train ...`
-  command with `--resume latest` appended.
+- **Resume after disconnect:** run the same `python3 -m auroralm.train ...`
+  command omitting `--init-from` and `--upcycle-dense-to-moe` and appending
+  `--resume latest`.
 
 ## 8. Stage G4 — scale-up gate (`SMALL`, `~124M` parameters, `ctx=2048`)
 

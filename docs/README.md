@@ -12,6 +12,7 @@ detail it links to.
 | [PILOT_ABLATION_REPORT.md](PILOT_ABLATION_REPORT.md) | Measured single-seed v4 pilot ablation results and [JSON metrics](benchmarks/pilot_ablation_results.json) |
 | [STAGE_G2_ABLATION_REPORT.md](STAGE_G2_ABLATION_REPORT.md) | Replicated 3-seed Colab T4 v4 state-conditioning ablation report and [JSON receipt](benchmarks/stage_g2_ablation_results.json) |
 | [STAGE_G3_MOE_ABLATION_REPORT.md](STAGE_G3_MOE_ABLATION_REPORT.md) | Replicated 3-seed Colab T4 Sparse-MoE (`MOE_PILOT`) state-prior routing ablation report and [JSON receipt](benchmarks/stage_g3_moe_ablation_results.json) |
+| [STAGE_G3_5_UPCYCLED_MOE_REPORT.md](STAGE_G3_5_UPCYCLED_MOE_REPORT.md) | Replicated 3-seed Colab T4 dense-to-MoE sparse-upcycled `MOE_PILOT` routing ablation report and [JSON receipt](benchmarks/stage_g3_5_upcycled_moe_results.json) |
 | [GPU_TRAINING_SCHEDULE.md](GPU_TRAINING_SCHEDULE.md) | Four-stage CUDA training schedule, hardware requirements, and direct-comparison v4 ablation commands |
 | [AuroraLM - State-Driven MoE Roadmap.txt](<AuroraLM - State-Driven MoE Roadmap.txt>) | Longer research roadmap |
 | [Dev notes.txt](<Dev notes.txt>) | Historical development session log (2026-07-24) |
