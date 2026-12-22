@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import gzip
 import hashlib
 import json
 import subprocess
 import tempfile
 import unittest
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -17,11 +19,13 @@ from auroralm.state_schema import (
 )
 from scripts import colab_runner
 from scripts.colab_runner import (
+    FROZEN_SMOLLM_REVISION,
     FROZEN_V4_STATEFUL_SHA256,
     PROJECT_ROOT,
     ColabRunnerError,
     bootstrap_repo,
     build_train_command,
+    hydrate_smollm_shards,
     parse_version_triple,
     prepare_resumable_run_dir,
     query_nvidia_smi,
@@ -404,6 +408,143 @@ class TestColabRunner(unittest.TestCase):
             ckpt.write_bytes(b"corrupted-write")
             with self.assertRaisesRegex(ColabRunnerError, "SHA-256 mismatch"):
                 prepare_resumable_run_dir(run_dir, target_max_steps=1000)
+
+    def test_hydrate_smollm_shards_filters_hydrates_swh_and_reuses_receipts(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            out_dir = root / "drive_shards"
+            scratch_dir = root / "nvme_scratch"
+            download_calls: list[str] = []
+
+            def fake_download(url: str, destination: Path) -> None:
+                self.assertIn(FROZEN_SMOLLM_REVISION, url)
+                download_calls.append(url)
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                destination.write_text(url, encoding="utf-8")
+
+            def fake_iter_parquet(
+                parquet_path: Path,
+                _columns: Sequence[str] | None = None,
+            ) -> Iterator[dict[str, object]]:
+                url = parquet_path.read_text(encoding="utf-8")
+                if "fineweb-edu-dedup" in url:
+                    yield {
+                        "id": "fw-low",
+                        "text": "Low score document.",
+                        "metadata": {
+                            "int_score": 2,
+                            "language": "en",
+                            "token_count": 20,
+                        },
+                    }
+                    yield {
+                        "id": "fw-ok",
+                        "text": "High quality educational prose.",
+                        "metadata": {
+                            "int_score": 4,
+                            "language": "en",
+                            "language_score": 0.99,
+                            "token_count": 25,
+                        },
+                    }
+                elif "cosmopedia-v2" in url:
+                    yield {
+                        "text": "Cosmopedia textbook chapter.",
+                        "token_length": 18,
+                        "audience": "general",
+                        "format": "textbook",
+                        "seed_data": "openstax",
+                    }
+                elif "python-edu" in url:
+                    yield {
+                        "blob_id": "missing-404",
+                        "int_score": 5,
+                        "repo_name": "org/missing",
+                    }
+                    yield {
+                        "blob_id": "low-score-blob",
+                        "int_score": 2,
+                        "repo_name": "org/low",
+                    }
+                    yield {
+                        "blob_id": "valid-py-blob",
+                        "int_score": 5,
+                        "repo_name": "org/math",
+                        "src_encoding": "utf-8",
+                    }
+
+            swh_blobs = {
+                "valid-py-blob": gzip.compress(
+                    b"def compute_area(radius):\r\n    return 3.14159 * radius * radius\r\n"
+                ),
+            }
+
+            def fake_fetch_swh(blob_id: str) -> bytes | None:
+                raw = swh_blobs.get(blob_id)
+                if raw is None:
+                    return None
+                return gzip.decompress(raw)
+
+            first = hydrate_smollm_shards(
+                output_dir=out_dir,
+                scratch_dir=scratch_dir,
+                tokenizer_dir=PROJECT_ROOT / "artifacts" / "aurora_bpe_8192_v1",
+                fineweb_target_tokens=20,
+                cosmopedia_target_tokens=15,
+                python_edu_target_tokens=5,
+                swh_workers=2,
+                shard_counts={
+                    "fineweb-edu-dedup": 1,
+                    "cosmopedia-v2": 1,
+                    "python-edu": 1,
+                },
+                download_file_fn=fake_download,
+                iter_parquet_rows_fn=fake_iter_parquet,
+                fetch_swh_blob_fn=fake_fetch_swh,
+            )
+            self.assertEqual(len(download_calls), 3)
+            self.assertEqual(
+                first["shards"]["fineweb-edu-dedup"]["status"],
+                "hydrated",
+            )
+            self.assertEqual(first["shards"]["cosmopedia-v2"]["status"], "hydrated")
+            self.assertEqual(first["shards"]["python-edu"]["status"], "hydrated")
+            self.assertEqual(first["shards"]["python-edu"]["skipped_blobs"], 1)
+
+            py_row = json.loads(
+                (out_dir / "python_edu_hydrated.jsonl")
+                .read_text(encoding="utf-8")
+                .strip()
+            )
+            self.assertEqual(
+                py_row["text"],
+                "def compute_area(radius):\n    return 3.14159 * radius * radius",
+            )
+            self.assertGreaterEqual(py_row["token_count"], 5)
+
+            # Second invocation reuses verified receipts without re-downloading.
+            second = hydrate_smollm_shards(
+                output_dir=out_dir,
+                scratch_dir=scratch_dir,
+                tokenizer_dir=PROJECT_ROOT / "artifacts" / "aurora_bpe_8192_v1",
+                fineweb_target_tokens=20,
+                cosmopedia_target_tokens=15,
+                python_edu_target_tokens=5,
+                swh_workers=2,
+                shard_counts={
+                    "fineweb-edu-dedup": 1,
+                    "cosmopedia-v2": 1,
+                    "python-edu": 1,
+                },
+                download_file_fn=fake_download,
+                iter_parquet_rows_fn=fake_iter_parquet,
+                fetch_swh_blob_fn=fake_fetch_swh,
+            )
+            self.assertEqual(len(download_calls), 3)
+            for key in ("fineweb-edu-dedup", "cosmopedia-v2", "python-edu"):
+                self.assertEqual(second["shards"][key]["status"], "reused")
 
 
 if __name__ == "__main__":
