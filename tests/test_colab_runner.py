@@ -334,8 +334,9 @@ class TestColabRunner(unittest.TestCase):
                     "--",
                     "--init-from",
                     "/content/drive/base",
+                    "--upcycle-dense-to-moe",
                     "--model-config",
-                    "pilot",
+                    "moe_pilot",
                     "--amp",
                     "auto",
                 ],
@@ -343,11 +344,12 @@ class TestColabRunner(unittest.TestCase):
             )
             self.assertEqual((action, step), ("start", 0))
             self.assertIn("--init-from", cmd)
+            self.assertIn("--upcycle-dense-to-moe", cmd)
             self.assertNotIn("--resume", cmd)
             self.assertFalse((run_dir / "run_config.json").exists())
 
-            # 3. Verified partial checkpoint -> seamless --resume latest, strips --init-from,
-            # and preserves locked settings.amp (e.g. float16 if resumed on L4/A100).
+            # 3. Verified partial checkpoint -> seamless --resume latest, strips --init-from
+            # and --upcycle-dense-to-moe, and preserves locked settings.amp.
             (run_dir / "run_config.json").write_text(
                 json.dumps({"settings": {"amp": "float16"}}),
                 encoding="utf-8",
@@ -372,8 +374,9 @@ class TestColabRunner(unittest.TestCase):
                     "--",
                     "--init-from",
                     "/content/drive/base",
+                    "--upcycle-dense-to-moe",
                     "--model-config",
-                    "pilot",
+                    "moe_pilot",
                     "--amp",
                     "auto",
                 ],
@@ -382,6 +385,7 @@ class TestColabRunner(unittest.TestCase):
             self.assertEqual((action, step), ("resume", 500))
             self.assertNotIn("--init-from", cmd)
             self.assertNotIn("/content/drive/base", cmd)
+            self.assertNotIn("--upcycle-dense-to-moe", cmd)
             amp_idx = cmd.index("--amp")
             self.assertEqual(cmd[amp_idx + 1], "float16")
             self.assertEqual(cmd[-2:], ["--resume", "latest"])

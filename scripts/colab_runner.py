@@ -615,7 +615,7 @@ def prepare_resumable_run_dir(
 
 
 def _strip_init_from_args(args: Sequence[str]) -> list[str]:
-    """Remove --init-from flags when switching an interrupted phase to --resume."""
+    """Remove --init-from and --upcycle-dense-to-moe flags when switching to --resume."""
     filtered: list[str] = []
     skip_next = False
     for token in args:
@@ -626,6 +626,8 @@ def _strip_init_from_args(args: Sequence[str]) -> list[str]:
             skip_next = True
             continue
         if token.startswith("--init-from="):
+            continue
+        if token == "--upcycle-dense-to-moe":
             continue
         filtered.append(token)
     return filtered
