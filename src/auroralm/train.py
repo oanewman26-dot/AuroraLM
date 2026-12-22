@@ -94,6 +94,24 @@ MODEL_CONFIG_PRESETS: dict[str, AuroraLMConfig] = {
     "moe_pilot": MOE_PILOT,
 }
 
+_UPCYCLE_SHARED_MODEL_KEYS: tuple[str, ...] = (
+    "schema_version",
+    "schema_fingerprint",
+    "vocab_size",
+    "context_length",
+    "hidden_size",
+    "num_layers",
+    "num_attention_heads",
+    "num_kv_heads",
+    "intermediate_size",
+    "source_state_dim",
+    "regulator_dim",
+    "state_size",
+    "state_hidden_dim",
+    "state_dropout",
+    "rms_norm_eps",
+)
+
 DEFAULT_DATASET_DIR = Path("data/aurora_smollm_v1")
 DEFAULT_TOKENIZER_DIR = Path("artifacts/aurora_bpe_8192_v1")
 DOCUMENTS_FILENAME = "documents.jsonl"
@@ -2100,6 +2118,7 @@ def inspect_initial_checkpoint(
     model_config: AuroraLMConfig,
     contracts: TrainingContracts,
     device: torch.device,
+    upcycle_dense_to_moe: bool = False,
 ) -> tuple[dict[str, Any], Mapping[str, torch.Tensor]]:
     checkpoint_path, checkpoint_hash = resolve_initial_checkpoint(source)
     try:
@@ -2119,7 +2138,36 @@ def inspect_initial_checkpoint(
     source_contract = checkpoint.get("contract")
     if not isinstance(source_contract, dict):
         raise ContractError("Initial checkpoint contract is missing.")
-    if source_contract.get("model_config") != asdict(model_config):
+    if upcycle_dense_to_moe:
+        if isinstance(model_config.num_experts, bool) or model_config.num_experts < 1:
+            raise ContractError(
+                "--upcycle-dense-to-moe requires an MoE target model (num_experts > 0)."
+            )
+        source_model_config = source_contract.get("model_config")
+        if not isinstance(source_model_config, Mapping):
+            raise ContractError("Initial checkpoint model configuration is missing.")
+        source_num_experts = source_model_config.get("num_experts")
+        if (
+            isinstance(source_num_experts, bool)
+            or not isinstance(source_num_experts, int)
+            or source_num_experts != 0
+        ):
+            raise ContractError(
+                "--upcycle-dense-to-moe requires a dense source checkpoint "
+                "(num_experts == 0)."
+            )
+        target_model_dict = asdict(model_config)
+        mismatched_keys = [
+            key
+            for key in _UPCYCLE_SHARED_MODEL_KEYS
+            if source_model_config.get(key) != target_model_dict[key]
+        ]
+        if mismatched_keys:
+            raise ContractError(
+                "Initial checkpoint backbone/state configuration does not match "
+                f"target MoE model ({', '.join(mismatched_keys)})."
+            )
+    elif source_contract.get("model_config") != asdict(model_config):
         raise ContractError("Initial checkpoint model configuration has drifted.")
     source_training_contracts = source_contract.get("contracts")
     if not isinstance(
@@ -2142,12 +2190,21 @@ def inspect_initial_checkpoint(
         or not isinstance(model_state, dict)
     ):
         raise ContractError("Initial checkpoint model state is incomplete.")
-    descriptor = {
-        "kind": "checkpoint",
-        "source_file": checkpoint_path.name,
-        "source_sha256": checkpoint_hash,
-        "source_completed_steps": completed_steps,
-    }
+    if upcycle_dense_to_moe:
+        descriptor: dict[str, Any] = {
+            "kind": "dense_to_moe_upcycle",
+            "source_file": checkpoint_path.name,
+            "source_sha256": checkpoint_hash,
+            "source_completed_steps": completed_steps,
+            "target_num_experts": model_config.num_experts,
+        }
+    else:
+        descriptor = {
+            "kind": "checkpoint",
+            "source_file": checkpoint_path.name,
+            "source_sha256": checkpoint_hash,
+            "source_completed_steps": completed_steps,
+        }
     return descriptor, model_state
 
 
@@ -2299,6 +2356,7 @@ def run_training(
     progress_every: int = 10,
     resume: str | None = None,
     init_from: Path | None = None,
+    upcycle_dense_to_moe: bool = False,
     stop_after_step: int | None = None,
     readiness_report_path: Path | None = None,
     dense_ablation_receipt_path: Path | None = None,
@@ -2314,6 +2372,10 @@ def run_training(
         )
     if resume is not None and init_from is not None:
         raise ValueError("--resume and --init-from are mutually exclusive.")
+    if resume is not None and upcycle_dense_to_moe:
+        raise ValueError("--resume and --upcycle-dense-to-moe are mutually exclusive.")
+    if upcycle_dense_to_moe and init_from is None:
+        raise ValueError("--upcycle-dense-to-moe requires --init-from.")
     if stop_after_step is not None and not 1 <= stop_after_step <= settings.max_steps:
         raise ValueError("stop_after_step must be between 1 and max_steps.")
 
@@ -2408,6 +2470,7 @@ def run_training(
             model_config=model_config,
             contracts=contracts,
             device=device,
+            upcycle_dense_to_moe=upcycle_dense_to_moe,
         )
 
     contract = _contract_payload(
@@ -2434,15 +2497,25 @@ def run_training(
     model = AuroraLM(model_config).to(device)
     if initial_model_state is not None:
         try:
-            model.load_state_dict(initial_model_state, strict=True)
-        except RuntimeError as exc:
+            if upcycle_dense_to_moe:
+                model.upcycle_from_dense_state_dict_(initial_model_state)
+            else:
+                model.load_state_dict(initial_model_state, strict=True)
+        except (RuntimeError, TypeError, ValueError) as exc:
             raise ContractError(
                 "Initial checkpoint weights do not match the model."
             ) from exc
-        print(
-            f"Initialised from {initialization['source_file']} at source "
-            f"step {initialization['source_completed_steps']}."
-        )
+        if upcycle_dense_to_moe:
+            print(
+                f"Upcycled dense checkpoint {initialization['source_file']} "
+                f"at source step {initialization['source_completed_steps']} "
+                f"into {model_config.num_experts} experts."
+            )
+        else:
+            print(
+                f"Initialised from {initialization['source_file']} at source "
+                f"step {initialization['source_completed_steps']}."
+            )
         del initial_model_state
     optimizer = torch.optim.AdamW(
         model.parameters(),
@@ -2972,6 +3045,15 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--upcycle-dense-to-moe",
+        action="store_true",
+        help=(
+            "Function-preserving sparse upcycling: clone dense SwiGLU FFN "
+            "weights from --init-from into all MoE experts while keeping "
+            "freshly seeded router and state routing-prior heads."
+        ),
+    )
+    parser.add_argument(
         "--stop-after-step",
         type=int,
         help="Cleanly stop after this step; useful for pre-emption tests.",
@@ -3050,6 +3132,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         progress_every=args.progress_every,
         resume=args.resume,
         init_from=args.init_from,
+        upcycle_dense_to_moe=args.upcycle_dense_to_moe,
         stop_after_step=args.stop_after_step,
         readiness_report_path=args.readiness_report,
         dense_ablation_receipt_path=args.dense_ablation_receipt,
