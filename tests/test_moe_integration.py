@@ -3,7 +3,7 @@ from dataclasses import replace
 
 import torch
 
-from auroralm.config import AuroraLMConfig
+from auroralm.config import MOE_PILOT, PILOT, AuroraLMConfig
 from auroralm.NN import AuroraLM
 from auroralm.transformer_block import TransformerBlock
 
@@ -161,6 +161,93 @@ class TestMoEIntegration(unittest.TestCase):
         for bad_scale in (-0.1, float("nan"), float("inf"), True):
             with self.assertRaises(ValueError):
                 TransformerBlock(replace(zero_config, state_prior_scale=bad_scale))
+
+    def test_full_model_upcycle_from_dense_preserves_step_zero_logits(self):
+        torch.manual_seed(36)
+        dense_model = AuroraLM(PILOT).eval()
+        # Give state_head and block AdaLN conditioners non-zero converged weights so
+        # step-0 equivalence exercises the full conditioned path rather than zeros.
+        with torch.no_grad():
+            assert dense_model.state_encoder is not None
+            dense_model.state_encoder.state_head.weight.normal_(mean=0.0, std=0.05)
+            dense_model.state_encoder.state_head.bias.normal_(mean=0.0, std=0.02)
+            for dense_block in dense_model.blocks:
+                dense_block.attn_cond.mlp[-1].weight.normal_(mean=0.0, std=0.03)
+                dense_block.attn_cond.mlp[-1].bias.normal_(mean=0.0, std=0.01)
+                dense_block.ffn_cond.mlp[-1].weight.normal_(mean=0.0, std=0.03)
+                dense_block.ffn_cond.mlp[-1].bias.normal_(mean=0.0, std=0.01)
+
+        moe_config = replace(MOE_PILOT, state_prior_scale=0.15)
+        moe_model = AuroraLM(moe_config).eval()
+        assert moe_model.state_encoder is not None
+        assert moe_model.state_encoder.routing_head is not None
+        initial_routing_head = (
+            moe_model.state_encoder.routing_head.weight.detach().clone()
+        )
+        initial_token_routers = [
+            block.ffn.router.token_router.weight.detach().clone()
+            for block in moe_model.blocks
+        ]
+
+        rng_before = torch.get_rng_state()
+        returned = moe_model.upcycle_from_dense_state_dict_(dense_model.state_dict())
+        rng_after = torch.get_rng_state()
+
+        self.assertIs(returned, moe_model)
+        self.assertTrue(torch.equal(rng_before, rng_after))
+        self.assertTrue(
+            torch.equal(
+                initial_routing_head,
+                moe_model.state_encoder.routing_head.weight,
+            )
+        )
+        for expected_router, block in zip(initial_token_routers, moe_model.blocks):
+            self.assertTrue(
+                torch.equal(expected_router, block.ffn.router.token_router.weight)
+            )
+
+        tokens = torch.randint(0, PILOT.vocab_size, (2, 12))
+        aurora_state = torch.rand(2, PILOT.source_state_dim)
+        regulators = torch.rand(2, PILOT.regulator_dim)
+
+        with torch.no_grad():
+            dense_uncond = dense_model(tokens, None)
+            moe_uncond = moe_model(tokens, None)
+            dense_state_only = dense_model(tokens, aurora_state)
+            moe_state_only = moe_model(tokens, aurora_state)
+            dense_full = dense_model(tokens, aurora_state, regulators)
+            moe_full, routing_outputs = moe_model(
+                tokens,
+                aurora_state,
+                regulators,
+                return_routing=True,
+            )
+
+        self.assertTrue(torch.allclose(dense_uncond, moe_uncond, atol=1e-6))
+        self.assertTrue(torch.allclose(dense_state_only, moe_state_only, atol=1e-6))
+        self.assertTrue(torch.allclose(dense_full, moe_full, atol=1e-6))
+        self.assertEqual(len(routing_outputs), MOE_PILOT.num_layers)
+        self.assertTrue(
+            any(
+                float(out.router.state_bias.abs().max()) > 0.0
+                for out in routing_outputs
+            )
+        )
+
+    def test_upcycle_from_dense_rejects_invalid_targets_and_corrupted_sources(self):
+        dense_model = AuroraLM(tiny_config(num_experts=0))
+        moe_model = AuroraLM(tiny_config(num_experts=4))
+
+        with self.assertRaisesRegex(ValueError, "requires an MoE target model"):
+            dense_model.upcycle_from_dense_state_dict_(dense_model.state_dict())
+
+        with self.assertRaises(RuntimeError):
+            moe_model.upcycle_from_dense_state_dict_(moe_model.state_dict())
+
+        missing_key_state = dict(dense_model.state_dict())
+        missing_key_state.pop("blocks.0.ffn.gate.weight")
+        with self.assertRaises(RuntimeError):
+            moe_model.upcycle_from_dense_state_dict_(missing_key_state)
 
 
 if __name__ == "__main__":
