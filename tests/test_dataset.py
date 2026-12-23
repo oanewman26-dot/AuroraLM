@@ -1,4 +1,5 @@
 import json
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -504,6 +505,70 @@ class TestDatasetBuilder(unittest.TestCase):
             )
             with self.assertRaisesRegex(DatasetError, "calibration contract"):
                 prepare_dataset(prebuilt_stateful_turns_path=tampered_ceiling)
+
+    def test_streaming_paragraph_reader_and_writer_match_reference_bytes(
+        self,
+    ) -> None:
+        cases = (
+            "",
+            "\n",
+            "\n\n",
+            "Alpha paragraph.",
+            "Alpha line 1\nAlpha line 2",
+            "\n\nLeading blank lines.\n \t \n\nSecond 🐍 paragraph 𝕏.\n\n",
+            "Windows CRLF one\r\n\r\nWindows CRLF two\r\n   \r\nThree   ",
+            "Single newline trailing spaces\n   ",
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for idx, sample in enumerate(cases):
+                path = root / f"case_{idx}.txt"
+                path.write_bytes(sample.encode("utf-8"))
+                expected = re.split(r"\n\s*\n+", path.read_text(encoding="utf-8"))
+                actual = list(dataset_module._iter_general_paragraphs(path))
+                self.assertEqual(actual, expected, msg=f"case {idx}: {sample!r}")
+
+            general_path = root / "ucs4_general.txt"
+            general_path.write_text(
+                "\n\nFirst UCS-4 paragraph 🐍 with math 𝕏.\n\n"
+                "Second paragraph — em-dash and spaces.\n\n",
+                encoding="utf-8",
+            )
+            code_path = root / "single_line_code.jsonl"
+            code_path.write_text(
+                json.dumps({"text": "value =   42"}) + "\n",
+                encoding="utf-8",
+            )
+            fixture = DatasetFixture(root)
+            prepared = fixture.prepare(
+                general_text_paths=[general_path],
+                code_jsonl_paths=[code_path],
+                validation_fraction=0.01,
+            )
+            out_dir = root / "stream_out"
+            manifest = write_dataset(prepared, out_dir)
+
+            self.assertEqual(
+                (out_dir / "documents.jsonl").read_bytes(),
+                dataset_module._jsonl_bytes(prepared["documents"]),
+            )
+            self.assertEqual(
+                (out_dir / "stateful_turns.jsonl").read_bytes(),
+                dataset_module._jsonl_bytes(prepared["stateful_turns"]),
+            )
+            expected_tok_bytes = ("\n".join(prepared["tokenizer_texts"]) + "\n").encode(
+                "utf-8"
+            )
+            self.assertEqual(
+                (out_dir / "tokenizer_corpus.txt").read_bytes(),
+                expected_tok_bytes,
+            )
+            self.assertEqual(
+                manifest["outputs"]["tokenizer_corpus.txt"]["bytes"],
+                len(expected_tok_bytes),
+            )
+            self.assertIn("value = 42", prepared["tokenizer_texts"])
+            self.assertNotIn("value =   42", prepared["tokenizer_texts"])
 
 
 if __name__ == "__main__":

@@ -22,7 +22,7 @@ import os
 import re
 import unicodedata
 from collections import Counter
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from datetime import datetime, timezone
 from math import isfinite
 from pathlib import Path
@@ -873,6 +873,47 @@ def extract_synthetic_rollouts(
     return records, sources
 
 
+def _iter_general_paragraphs(path: Path) -> Iterator[str]:
+    """Stream paragraphs matching ``re.split(r"\\n\\s*\\n+", path.read_text("utf-8"))``."""
+    try:
+        with path.open("r", encoding="utf-8") as handle:
+            buf: list[str] = []
+            in_sep = False
+            saw_any = False
+            last_ended_with_nl = False
+            for line_idx, raw_line in enumerate(handle):
+                saw_any = True
+                has_nl = raw_line.endswith("\n")
+                last_ended_with_nl = has_nl
+                content = raw_line[:-1] if has_nl else raw_line
+                if line_idx == 0:
+                    buf.append(content)
+                    continue
+                if has_nl and (content == "" or content.isspace()):
+                    if not in_sep:
+                        yield "\n".join(buf)
+                        buf = []
+                        in_sep = True
+                else:
+                    if in_sep:
+                        buf = [content]
+                        in_sep = False
+                    else:
+                        buf.append(content)
+            if not saw_any:
+                yield ""
+            elif last_ended_with_nl:
+                if in_sep:
+                    yield ""
+                else:
+                    buf.append("")
+                    yield "\n".join(buf)
+            else:
+                yield "\n".join(buf)
+    except (OSError, UnicodeDecodeError) as exc:
+        raise DatasetError(f"General text is not valid UTF-8: {path.name}") from exc
+
+
 def extract_general_text(
     paths: Iterable[Path],
     documents: DocumentAccumulator,
@@ -881,13 +922,8 @@ def extract_general_text(
     for path in sorted(paths, key=lambda value: str(value)):
         if not path.is_file():
             raise DatasetError(f"General text file not found: {path}")
-        try:
-            raw_text = path.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError) as exc:
-            raise DatasetError(f"General text is not valid UTF-8: {path.name}") from exc
         sources.append(_source_descriptor(path, "general_text"))
-        paragraphs = re.split(r"\n\s*\n+", raw_text)
-        for index, paragraph in enumerate(paragraphs):
+        for index, paragraph in enumerate(_iter_general_paragraphs(path)):
             documents.add(
                 paragraph,
                 source="general.text",
@@ -905,33 +941,33 @@ def extract_code_jsonl(
     for path in sorted(paths, key=lambda value: str(value)):
         if not path.is_file():
             raise DatasetError(f"Code JSONL file not found: {path}")
+        sources.append(_source_descriptor(path, "code_jsonl"))
         try:
-            lines = path.read_text(encoding="utf-8").splitlines()
+            with path.open("r", encoding="utf-8") as handle:
+                for line_number, line in enumerate(handle, start=1):
+                    if not line.strip():
+                        continue
+                    try:
+                        record = json.loads(line)
+                    except json.JSONDecodeError as exc:
+                        raise DatasetError(
+                            f"{path.name}:{line_number} is invalid JSON"
+                        ) from exc
+                    if not isinstance(record, Mapping) or not isinstance(
+                        record.get("text"), str
+                    ):
+                        raise DatasetError(
+                            f"{path.name}:{line_number} must be a JSON object with string 'text'"
+                        )
+                    documents.add(
+                        record["text"],
+                        source="general.code",
+                        source_index=line_number - 1,
+                        metadata={"source_name": path.name},
+                        preserve_newlines=True,
+                    )
         except (OSError, UnicodeDecodeError) as exc:
             raise DatasetError(f"Code JSONL is not valid UTF-8: {path.name}") from exc
-        sources.append(_source_descriptor(path, "code_jsonl"))
-        for line_number, line in enumerate(lines, start=1):
-            if not line.strip():
-                continue
-            try:
-                record = json.loads(line)
-            except json.JSONDecodeError as exc:
-                raise DatasetError(
-                    f"{path.name}:{line_number} is invalid JSON"
-                ) from exc
-            if not isinstance(record, Mapping) or not isinstance(
-                record.get("text"), str
-            ):
-                raise DatasetError(
-                    f"{path.name}:{line_number} must be a JSON object with string 'text'"
-                )
-            documents.add(
-                record["text"],
-                source="general.code",
-                source_index=line_number - 1,
-                metadata={"source_name": path.name},
-                preserve_newlines=True,
-            )
     return sources
 
 
@@ -955,7 +991,25 @@ def _tokenizer_texts(
 
     for document in documents:
         if document["split"] == "train":
-            add(document["text"])
+            provenance = document.get("provenance")
+            first_source = (
+                provenance[0].get("source")
+                if isinstance(provenance, Sequence)
+                and provenance
+                and isinstance(provenance[0], Mapping)
+                else None
+            )
+            doc_text = document.get("text")
+            dedup_sha = document.get("dedup_sha256")
+            if (
+                first_source != "general.code"
+                and isinstance(doc_text, str)
+                and doc_text
+                and isinstance(dedup_sha, str)
+            ):
+                by_key.setdefault(dedup_sha, doc_text)
+            else:
+                add(doc_text)
     for turn in [*legacy_turns, *stateful_turns]:
         if turn["split"] == "train":
             add(turn["input_text"])
@@ -980,18 +1034,51 @@ def _jsonl_bytes(records: Sequence[Mapping[str, Any]]) -> bytes:
     return (text + "\n").encode("utf-8")
 
 
-def _atomic_write(path: Path, data: bytes) -> None:
+def _iter_jsonl_chunks(records: Sequence[Mapping[str, Any]]) -> Iterator[bytes]:
+    for record in records:
+        line = json.dumps(
+            record,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        )
+        yield (line + "\n").encode("utf-8")
+
+
+def _iter_line_chunks(lines: Sequence[str]) -> Iterator[bytes]:
+    for line in lines:
+        yield (line + "\n").encode("utf-8")
+
+
+def _atomic_write_chunks(
+    path: Path,
+    chunks: Iterable[bytes],
+) -> dict[str, Any]:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(f".{path.name}.tmp")
+    digest = hashlib.sha256()
+    byte_count = 0
     try:
         with temporary.open("wb") as handle:
-            handle.write(data)
+            for chunk in chunks:
+                handle.write(chunk)
+                digest.update(chunk)
+                byte_count += len(chunk)
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(temporary, path)
     finally:
         if temporary.exists():
             temporary.unlink()
+    return {
+        "bytes": byte_count,
+        "sha256": digest.hexdigest(),
+    }
+
+
+def _atomic_write(path: Path, data: bytes) -> None:
+    _atomic_write_chunks(path, (data,) if data else ())
 
 
 def prepare_dataset(
@@ -1143,31 +1230,18 @@ def write_dataset(
         )
 
     output_descriptors: dict[str, dict[str, Any]] = {}
-    payload_builders = (
-        ("documents.jsonl", lambda: _jsonl_bytes(prepared["documents"])),
-        ("legacy_turns.jsonl", lambda: _jsonl_bytes(prepared["legacy_turns"])),
-        ("stateful_turns.jsonl", lambda: _jsonl_bytes(prepared["stateful_turns"])),
+    chunk_builders: tuple[tuple[str, Iterable[bytes]], ...] = (
+        ("documents.jsonl", _iter_jsonl_chunks(prepared["documents"])),
+        ("legacy_turns.jsonl", _iter_jsonl_chunks(prepared["legacy_turns"])),
+        ("stateful_turns.jsonl", _iter_jsonl_chunks(prepared["stateful_turns"])),
         (
             SYNTHETIC_ROLLOUTS_FILENAME,
-            lambda: _jsonl_bytes(prepared.get("synthetic_rollouts", ())),
+            _iter_jsonl_chunks(prepared.get("synthetic_rollouts", ())),
         ),
-        (
-            "tokenizer_corpus.txt",
-            lambda: (
-                "\n".join(prepared["tokenizer_texts"]) + "\n"
-                if prepared["tokenizer_texts"]
-                else ""
-            ).encode("utf-8"),
-        ),
+        ("tokenizer_corpus.txt", _iter_line_chunks(prepared["tokenizer_texts"])),
     )
-    for name, build_payload in payload_builders:
-        payload = build_payload()
-        _atomic_write(targets[name], payload)
-        output_descriptors[name] = {
-            "bytes": len(payload),
-            "sha256": _sha256_bytes(payload),
-        }
-        del payload
+    for name, chunks in chunk_builders:
+        output_descriptors[name] = _atomic_write_chunks(targets[name], chunks)
 
     manifest = {
         "dataset_format_version": DATASET_FORMAT_VERSION,
