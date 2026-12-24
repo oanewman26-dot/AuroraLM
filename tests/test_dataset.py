@@ -1,4 +1,5 @@
 import json
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -367,6 +368,207 @@ class TestDatasetBuilder(unittest.TestCase):
                 doc["text"],
                 "def add_numbers(a, b):\n    result = a + b\n\n    return result",
             )
+
+    def test_prebuilt_stateful_turns_preserves_exact_sha256_and_rejects_tampering(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            fixture = DatasetFixture(root)
+            for idx, emotion_val in enumerate((0.25, 0.40, 0.55), start=2):
+                extra_state = valid_state_record()
+                ts = f"2026-07-2{idx}T12:00:00+00:00"
+                extra_state["captured_at"] = ts
+                extra_state["values"][idx] = emotion_val
+                extra_session = {
+                    "format_version": 1,
+                    "session_id": f"session-extra-{idx}",
+                    "timestamp": ts,
+                    "turn": 1,
+                    "source": "omi",
+                    "input_text": f"Status check {idx}.",
+                    "output_text": f"Signal steady {idx}.",
+                    "expressed": True,
+                    "aurora_state": extra_state,
+                    "cognitive_regulators": valid_regulators(),
+                    "events": {"dominant_emotion": "curiosity"},
+                }
+                (fixture.sessions / f"aurora_training_session-{idx}.jsonl").write_text(
+                    json.dumps(extra_session) + "\n",
+                    encoding="utf-8",
+                )
+            first_out = root / "v1_dataset"
+            first_manifest = write_dataset(fixture.prepare(), first_out)
+            prebuilt_stateful = first_out / "stateful_turns.jsonl"
+
+            new_general = root / "general_250m.txt"
+            new_general.write_text(
+                "Educational prose paragraph one.\n\nEducational prose paragraph two.\n",
+                encoding="utf-8",
+            )
+            new_code = root / "python_edu.jsonl"
+            new_code.write_text(
+                json.dumps({"text": "def square(x):\n    return x * x\n"}) + "\n",
+                encoding="utf-8",
+            )
+
+            second_out = root / "v2_dataset"
+            rc = dataset_module.main(
+                [
+                    "build",
+                    "--general-text",
+                    str(new_general),
+                    "--code-jsonl",
+                    str(new_code),
+                    "--prebuilt-stateful-turns",
+                    str(prebuilt_stateful),
+                    "--output",
+                    str(second_out),
+                ]
+            )
+            self.assertEqual(rc, 0)
+
+            self.assertEqual(
+                (second_out / "stateful_turns.jsonl").read_bytes(),
+                prebuilt_stateful.read_bytes(),
+            )
+            second_manifest = json.loads(
+                (second_out / "manifest.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(
+                second_manifest["outputs"]["stateful_turns.jsonl"],
+                first_manifest["outputs"]["stateful_turns.jsonl"],
+            )
+            self.assertEqual(
+                second_manifest["summary"]["stateful_turns"],
+                first_manifest["summary"]["stateful_turns"],
+            )
+            self.assertTrue(
+                any(
+                    src["kind"] == "prebuilt_stateful_turns_jsonl"
+                    for src in second_manifest["sources"]
+                )
+            )
+            gate_2 = evaluate_state_material_gate(dataset_dir=second_out)
+            self.assertEqual(gate_2["status"], "PASS")
+
+            # Mutually exclusive with --sessions-dir.
+            with self.assertRaisesRegex(DatasetError, "Cannot combine"):
+                prepare_dataset(
+                    sessions_dir=fixture.sessions,
+                    prebuilt_stateful_turns_path=prebuilt_stateful,
+                )
+
+            # Rejects unallowlisted extra keys, synthetic rollout spoofing, and above-ceiling values.
+            base_row = json.loads(
+                prebuilt_stateful.read_text(encoding="utf-8").splitlines()[0]
+            )
+            tampered_extra = root / "tampered_extra.jsonl"
+            tampered_extra.write_text(
+                json.dumps({**base_row, "raw_fragments": ["forbidden"]}) + "\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(DatasetError, "violate allowlist"):
+                prepare_dataset(prebuilt_stateful_turns_path=tampered_extra)
+
+            tampered_synth = root / "tampered_synth.jsonl"
+            tampered_synth.write_text(
+                json.dumps(
+                    {
+                        **base_row,
+                        "aurora_state": {
+                            **base_row["aurora_state"],
+                            "source": SYNTHETIC_ROLLOUT_SOURCE,
+                        },
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(DatasetError, "state source must be"):
+                prepare_dataset(prebuilt_stateful_turns_path=tampered_synth)
+
+            tampered_ceiling = root / "tampered_ceiling.jsonl"
+            tampered_ceiling.write_text(
+                json.dumps(
+                    {
+                        **base_row,
+                        "aurora_state": {
+                            **base_row["aurora_state"],
+                            "values": [ACTIVATION_CEILING + 1e-4]
+                            + [0.0] * (EMOTION_COUNT - 1),
+                        },
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(DatasetError, "calibration contract"):
+                prepare_dataset(prebuilt_stateful_turns_path=tampered_ceiling)
+
+    def test_streaming_paragraph_reader_and_writer_match_reference_bytes(
+        self,
+    ) -> None:
+        cases = (
+            "",
+            "\n",
+            "\n\n",
+            "Alpha paragraph.",
+            "Alpha line 1\nAlpha line 2",
+            "\n\nLeading blank lines.\n \t \n\nSecond 🐍 paragraph 𝕏.\n\n",
+            "Windows CRLF one\r\n\r\nWindows CRLF two\r\n   \r\nThree   ",
+            "Single newline trailing spaces\n   ",
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for idx, sample in enumerate(cases):
+                path = root / f"case_{idx}.txt"
+                path.write_bytes(sample.encode("utf-8"))
+                expected = re.split(r"\n\s*\n+", path.read_text(encoding="utf-8"))
+                actual = list(dataset_module._iter_general_paragraphs(path))
+                self.assertEqual(actual, expected, msg=f"case {idx}: {sample!r}")
+
+            general_path = root / "ucs4_general.txt"
+            general_path.write_text(
+                "\n\nFirst UCS-4 paragraph 🐍 with math 𝕏.\n\n"
+                "Second paragraph — em-dash and spaces.\n\n",
+                encoding="utf-8",
+            )
+            code_path = root / "single_line_code.jsonl"
+            code_path.write_text(
+                json.dumps({"text": "value =   42"}) + "\n",
+                encoding="utf-8",
+            )
+            fixture = DatasetFixture(root)
+            prepared = fixture.prepare(
+                general_text_paths=[general_path],
+                code_jsonl_paths=[code_path],
+                validation_fraction=0.01,
+            )
+            out_dir = root / "stream_out"
+            manifest = write_dataset(prepared, out_dir)
+
+            self.assertEqual(
+                (out_dir / "documents.jsonl").read_bytes(),
+                dataset_module._jsonl_bytes(prepared["documents"]),
+            )
+            self.assertEqual(
+                (out_dir / "stateful_turns.jsonl").read_bytes(),
+                dataset_module._jsonl_bytes(prepared["stateful_turns"]),
+            )
+            expected_tok_bytes = ("\n".join(prepared["tokenizer_texts"]) + "\n").encode(
+                "utf-8"
+            )
+            self.assertEqual(
+                (out_dir / "tokenizer_corpus.txt").read_bytes(),
+                expected_tok_bytes,
+            )
+            self.assertEqual(
+                manifest["outputs"]["tokenizer_corpus.txt"]["bytes"],
+                len(expected_tok_bytes),
+            )
+            self.assertIn("value = 42", prepared["tokenizer_texts"])
+            self.assertNotIn("value =   42", prepared["tokenizer_texts"])
 
 
 if __name__ == "__main__":

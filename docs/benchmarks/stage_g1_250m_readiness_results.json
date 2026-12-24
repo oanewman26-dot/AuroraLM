@@ -1,0 +1,287 @@
+{
+  "stage": "G1_250M_readiness",
+  "date": "2026-12-24",
+  "status": "completed_gate1_not_ready_capacity_bound_gate2_pass",
+  "git_commit_trained": "bb6c678",
+  "environment": {
+    "platform": "Google Colab Pro",
+    "gpu": "NVIDIA Tesla T4 (16 GB VRAM, Turing sm_75)",
+    "driver_version": "580.82.07",
+    "cuda_version": "13.0",
+    "torch_version": "2.14.1+cu130",
+    "resolved_amp": "float16",
+    "grad_scaler_enabled": true,
+    "cublas_workspace_config": ":4096:8",
+    "deterministic_algorithms": true
+  },
+  "reproducibility_pins": {
+    "state_schema_version": "aurora-state-171-effective/v4",
+    "state_schema_fingerprint": "d66d0993e77af71b3af245165c0f12acba1602b532619698464d35a0f7fd523a",
+    "regulator_count": 11,
+    "activation_ceiling": 0.6755945865328331,
+    "calibration_manifest": "calibration/activation_calibration_v3.json",
+    "tokenizer_artifact": "artifacts/aurora_bpe_8192_v1",
+    "tokenizer_fingerprint": "45cc10034fb48082d8c997c25a18a6d15f00f4b7335a231a1acdcf282030f14e",
+    "smollm_corpus_revision": "3ba9d605774198c5868892d7a8deda78031a781f",
+    "smollm_sampler_seed": "aurora-smollm-v2",
+    "dataset_seed": "aurora-dataset-v1",
+    "stateful_turns_sha256": "3e596e5a5063519dd1b09e57bbe2d527920d74e3aac68c0daf75eb8d0815c34a"
+  },
+  "hydrated_shards": {
+    "fineweb-edu-dedup": {
+      "min_score": 3,
+      "target_tokens": 200000000,
+      "actual_tokens": 200000435,
+      "row_count": 183926,
+      "bytes": 965759119,
+      "sha256": "7c15097781b9e60152044ee9504c15f9126ceb7f5f2b09b4314668e760964b9e"
+    },
+    "cosmopedia-v2": {
+      "min_score": null,
+      "target_tokens": 60000000,
+      "actual_tokens": 60000232,
+      "row_count": 74618,
+      "bytes": 290941337,
+      "sha256": "8bced72cab9dc33008f6d4ec4bfe34d689d06bc8727fc3a812b53bd4735de452"
+    },
+    "python-edu": {
+      "min_score": 4,
+      "target_tokens": 30000000,
+      "actual_tokens": 30000003,
+      "row_count": 32589,
+      "bytes": 62774408,
+      "sha256": "77233cdd903a986559ef83fdc97e8237bf009178bcb3806e2e2ba40464670a92"
+    }
+  },
+  "dataset_pilot_gpu_250m_v4": {
+    "sampled_inputs": {
+      "fineweb_edu_dedup_txt": {
+        "target_tokens": 175000000,
+        "bytes": 813180223,
+        "sha256": "b30120fa5b9423deb963329794983fe8c7bfb6905aad2e6f6a2b37a5db599b20"
+      },
+      "cosmopedia_v2_txt": {
+        "target_tokens": 50000000,
+        "bytes": 232488502,
+        "sha256": "fff35e92d008a61b9587bc0619456bbbaa0ce5951f4b69f918b208800e8530c1"
+      },
+      "python_edu_jsonl": {
+        "target_tokens": 25000000,
+        "bytes": 48649813,
+        "sha256": "d9092511ab4582539f03c1ed360a1f3d13b772777e5b4d5a702e4428d958d27b"
+      }
+    },
+    "outputs": {
+      "documents.jsonl": {
+        "total_documents": 249417,
+        "train_documents": 224290,
+        "validation_documents": 25127,
+        "bytes": 1185118286,
+        "sha256": "36fe764f4d6bfaf43e698718158a4a2dc59870af32803f37272e1f81a16a344a"
+      },
+      "stateful_turns.jsonl": {
+        "total_rows": 19649,
+        "train_rows": 18008,
+        "validation_rows": 1641,
+        "usable_train_pairs": 13826,
+        "usable_validation_pairs": 1327,
+        "bytes": 41691721,
+        "sha256": "3e596e5a5063519dd1b09e57bbe2d527920d74e3aac68c0daf75eb8d0815c34a"
+      },
+      "tokenizer_corpus.txt": {
+        "train_texts": 238466,
+        "bytes": 981597155,
+        "sha256": "d77a3f343dfad2403f614c77c7d4f66cdd03890d7a40ee7f9b730fdc01e526bf"
+      }
+    },
+    "packed_blocks_ctx512": {
+      "train_blocks": 496883,
+      "train_tokens": 254404096,
+      "validation_blocks": 53569,
+      "validation_tokens": 27427328,
+      "total_packed_tokens": 281831424,
+      "expansion_factor_vs_9_8m_slice": 28.8
+    }
+  },
+  "training_runs": {
+    "gpu_base_250m_v4_control_pilot": {
+      "model_config": "control_pilot",
+      "parameters_total": 8350976,
+      "parameters_active": 8350976,
+      "training_mode": "dense_neutral_state",
+      "seed": 20260728,
+      "max_steps": 16000,
+      "batch_size": 32,
+      "gradient_accumulation": 2,
+      "tokens_per_step": 32768,
+      "total_token_steps": 524288000,
+      "max_lr": 0.0006,
+      "min_lr": 6e-05,
+      "warmup_steps": 400,
+      "milestone_validation_loss": {
+        "1": 9.1797,
+        "500": 5.2662,
+        "1000": 4.7032,
+        "2000": 4.3226,
+        "4000": 4.0476,
+        "5000": 3.959,
+        "8000": 3.8075,
+        "10000": 3.7489,
+        "12000": 3.7058,
+        "14000": 3.6766,
+        "15000": 3.6674,
+        "16000": 3.6622578851758614
+      },
+      "final_validation_loss": 3.6622578851758614,
+      "final_validation_perplexity": 38.949186454358454,
+      "recent_5_eval_improvement": 0.014338044771839975,
+      "monotonic_eval_checkpoints": "32/32"
+    },
+    "gpu_base_250m_v4_pilot": {
+      "model_config": "pilot",
+      "parameters_total": 9994960,
+      "parameters_active": 8350976,
+      "training_mode": "dense_neutral_state",
+      "seed": 20260728,
+      "max_steps": 16000,
+      "batch_size": 32,
+      "gradient_accumulation": 2,
+      "tokens_per_step": 32768,
+      "total_token_steps": 524288000,
+      "max_lr": 0.0006,
+      "min_lr": 6e-05,
+      "warmup_steps": 400,
+      "milestone_validation_loss": {
+        "1": 9.1771,
+        "500": 5.2678,
+        "1000": 4.6996,
+        "2000": 4.3122,
+        "4000": 4.0648,
+        "5000": 3.9912,
+        "8000": 3.8228,
+        "10000": 3.7576,
+        "12000": 3.7126,
+        "14000": 3.6827,
+        "15000": 3.6735,
+        "16000": 3.6676
+      },
+      "final_validation_loss": 3.6676,
+      "final_validation_perplexity": 39.1578,
+      "recent_5_eval_improvement": 0.0151,
+      "monotonic_eval_checkpoints": "32/32"
+    },
+    "gpu_base_250m_v4_pilot_cooldown": {
+      "model_config": "pilot",
+      "initialized_from": "gpu_base_250m_v4_pilot/step_00016000.pt",
+      "parameters_total": 9994960,
+      "parameters_active": 8350976,
+      "training_mode": "dense_neutral_state",
+      "seed": 20260729,
+      "max_steps": 2500,
+      "cumulative_steps": 18500,
+      "batch_size": 32,
+      "gradient_accumulation": 2,
+      "tokens_per_step": 32768,
+      "total_token_steps": 81920000,
+      "cumulative_token_steps": 606208000,
+      "max_lr": 6e-05,
+      "min_lr": 1.5e-05,
+      "warmup_steps": 100,
+      "milestone_validation_loss": {
+        "250": 3.667,
+        "500": 3.6658,
+        "750": 3.6645,
+        "1000": 3.6628,
+        "1250": 3.6604,
+        "1500": 3.6585,
+        "1750": 3.6567,
+        "2000": 3.655,
+        "2250": 3.6539,
+        "2500": 3.653158208731008
+      },
+      "final_validation_loss": 3.653158208731008,
+      "final_validation_perplexity": 38.59636915601992,
+      "recent_5_eval_improvement": 0.005352437078933736,
+      "monotonic_eval_checkpoints": "10/10"
+    }
+  },
+  "memorisation_audits_16_word_shingles": {
+    "qualitative_phase2_conservative.json": {
+      "candidate_shingles": 134,
+      "exact_matches": 0,
+      "shingle_words": 16
+    },
+    "qualitative_phase2_greedy.json": {
+      "candidate_shingles": 134,
+      "exact_matches": 0,
+      "shingle_words": 16
+    },
+    "qualitative_phase2_sampled.json": {
+      "candidate_shingles": 118,
+      "exact_matches": 0,
+      "shingle_words": 16
+    },
+    "qualitative_step_5000.json": {
+      "candidate_shingles": 134,
+      "exact_matches": 0,
+      "shingle_words": 16
+    },
+    "qualitative_step_5000_conservative.json": {
+      "candidate_shingles": 123,
+      "exact_matches": 0,
+      "shingle_words": 16
+    },
+    "qualitative_step_5000_greedy.json": {
+      "candidate_shingles": 135,
+      "exact_matches": 0,
+      "shingle_words": 16
+    },
+    "total_candidate_shingles": 778,
+    "total_exact_matches": 0
+  },
+  "readiness_audit": {
+    "gate_1": {
+      "status": "NOT_READY",
+      "candidate_complete": true,
+      "improves_on_baseline": true,
+      "candidate_minus_baseline_nats": -0.009099676444853463,
+      "plateau_pass": true,
+      "recent_validation_improvement": 0.005352437078933736,
+      "maximum_recent_validation_improvement": 0.01,
+      "semantic_review": {
+        "blind_seed": "auroralm-base-readiness-v1",
+        "review_status": "complete",
+        "status": "fail",
+        "threshold": 2.5,
+        "candidate_means": {
+          "prompt_intent_retention": 0.4166666666666667,
+          "clause_to_clause_coherence": 1.1666666666666667,
+          "semantic_stability": 0.75
+        },
+        "baseline_means": {
+          "prompt_intent_retention": 0.9166666666666666,
+          "clause_to_clause_coherence": 1.0833333333333333,
+          "semantic_stability": 0.9166666666666666
+        },
+        "head_to_head_12_items": {
+          "candidate_wins": 3,
+          "baseline_wins": 6,
+          "ties": 3
+        }
+      },
+      "reasons": [
+        "candidate failed the blinded semantic threshold"
+      ]
+    },
+    "gate_2": {
+      "status": "PASS",
+      "valid_rows": 19649,
+      "invalid_rows": 0,
+      "activation_ceiling": 0.6755945865328331
+    },
+    "decision": {
+      "state_ablation_authorised": false,
+      "status": "BLOCKED"
+    }
+  }
+}

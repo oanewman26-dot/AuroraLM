@@ -22,7 +22,17 @@ sys.path.insert(
 import torch
 import torch.nn.functional as F
 
-from auroralm.config import CONTROL_PILOT, PILOT, STATE_SCHEMA_VERSION
+from auroralm.config import (
+    CONTROL_PILOT,
+    CONTROL_SMALL,
+    CONTROL_SMALL_8K,
+    MOE_SMALL,
+    MOE_SMALL_8K,
+    PILOT,
+    SMALL,
+    SMALL_8K,
+    STATE_SCHEMA_VERSION,
+)
 from auroralm.NN import AuroraLM
 
 # ---------------------------------------------------------------------------
@@ -382,6 +392,32 @@ def test_schema_version_in_state_dict():
     assert model.config.schema_version == STATE_SCHEMA_VERSION
 
 
+def test_small_presets_alignment_and_8k_tokenizer_compatibility() -> None:
+    """SMALL_8K, CONTROL_SMALL_8K, and MOE_SMALL_8K stay aligned with SMALL and 8k vocab."""
+    assert SMALL_8K.vocab_size == PILOT.vocab_size == 8192
+    assert SMALL_8K.hidden_size == SMALL.hidden_size == 768
+    assert SMALL_8K.num_layers == SMALL.num_layers == 12
+    assert SMALL_8K.context_length == SMALL.context_length == 2048
+    assert SMALL_8K.state_size == SMALL.state_size == 16
+    assert SMALL_8K.state_hidden_dim == SMALL.state_hidden_dim == 128
+
+    assert CONTROL_SMALL.state_size == 0 and CONTROL_SMALL.state_hidden_dim == 0
+    assert (
+        CONTROL_SMALL_8K.state_size == 0
+        and CONTROL_SMALL_8K.state_hidden_dim == 0
+        and CONTROL_SMALL_8K.vocab_size == PILOT.vocab_size
+    )
+    assert MOE_SMALL.num_experts == 8 and MOE_SMALL.top_k_experts == 2
+    assert (
+        MOE_SMALL_8K.num_experts == 8
+        and MOE_SMALL_8K.top_k_experts == 2
+        and MOE_SMALL_8K.vocab_size == PILOT.vocab_size
+    )
+    assert CONTROL_SMALL_8K.estimated_params() == 88_099_584
+    assert SMALL_8K.estimated_params() == 116_786_832
+    assert MOE_SMALL_8K.estimated_params() == 513_223_416
+
+
 # ---------------------------------------------------------------------------
 # Direct execution
 # ---------------------------------------------------------------------------
@@ -403,6 +439,7 @@ if __name__ == "__main__":
         test_state_encoder_shapes,
         test_parameter_count,
         test_schema_version_in_state_dict,
+        test_small_presets_alignment_and_8k_tokenizer_compatibility,
     ]
 
     passed = 0

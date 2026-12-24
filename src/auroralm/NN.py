@@ -1,12 +1,15 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
+from dataclasses import replace
 from typing import Literal, overload
 
 import torch
 import torch.nn as nn
 
 from auroralm.config import AuroraLMConfig
-from auroralm.experts import SparseMoEOutput
+from auroralm.experts import SparseMoE, SparseMoEOutput
+from auroralm.feedforward import SwiGLU
 from auroralm.rms_norm import RMSNorm
 from auroralm.state_encoder import StateEncoder
 from auroralm.transformer_block import TransformerBlock
@@ -148,6 +151,97 @@ class AuroraLM(nn.Module):
         if return_routing:
             return logits, tuple(routing_outputs)
         return logits
+
+    def upcycle_from_dense_state_dict_(
+        self,
+        dense_state_dict: Mapping[str, torch.Tensor],
+    ) -> AuroraLM:
+        """Function-preserving sparse upcycling from a dense checkpoint state dict.
+
+        Validates ``dense_state_dict`` strictly against the matched dense
+        architecture (``num_experts=0``), copies all shared backbone and state
+        conditioning weights, and clones each layer's dense ``SwiGLU`` into all
+        ``num_experts`` while preserving this model's freshly seeded per-layer
+        ``MoERouter`` and ``StateEncoder.routing_head`` weights.
+        """
+        if isinstance(self.config.num_experts, bool) or self.config.num_experts < 1:
+            raise ValueError(
+                "upcycle_from_dense_state_dict_ requires an MoE target model "
+                "(config.num_experts >= 1)."
+            )
+        if not isinstance(dense_state_dict, Mapping):
+            raise TypeError("dense_state_dict must be a state-dict mapping.")
+
+        dense_config = replace(
+            self.config,
+            name=f"{self.config.name}_dense_source",
+            num_experts=0,
+            state_prior_scale=0.0,
+        )
+        cpu_rng_state = torch.get_rng_state()
+        try:
+            dense_model = AuroraLM(dense_config)
+        finally:
+            torch.set_rng_state(cpu_rng_state)
+
+        dense_model.load_state_dict(dense_state_dict, strict=True)
+
+        self.embedding.load_state_dict(dense_model.embedding.state_dict(), strict=True)
+        self.norm.load_state_dict(dense_model.norm.state_dict(), strict=True)
+        self.output.load_state_dict(dense_model.output.state_dict(), strict=True)
+
+        if self.state_encoder is not None:
+            if dense_model.state_encoder is None:
+                raise RuntimeError("Dense source model is missing state_encoder.")
+            self.state_encoder.trunk.load_state_dict(
+                dense_model.state_encoder.trunk.state_dict(),
+                strict=True,
+            )
+            self.state_encoder.state_head.load_state_dict(
+                dense_model.state_encoder.state_head.state_dict(),
+                strict=True,
+            )
+
+        for moe_block, dense_block in zip(self.blocks, dense_model.blocks):
+            if not isinstance(moe_block, TransformerBlock) or not isinstance(
+                dense_block, TransformerBlock
+            ):
+                raise RuntimeError("Unexpected block type during dense-to-MoE upcycle.")
+            moe_block.attn_norm.load_state_dict(
+                dense_block.attn_norm.state_dict(),
+                strict=True,
+            )
+            moe_block.ffn_norm.load_state_dict(
+                dense_block.ffn_norm.state_dict(),
+                strict=True,
+            )
+            moe_block.attn.load_state_dict(
+                dense_block.attn.state_dict(),
+                strict=True,
+            )
+            if moe_block.attn_cond is not None:
+                if dense_block.attn_cond is None:
+                    raise RuntimeError("Dense source block is missing attn_cond.")
+                moe_block.attn_cond.load_state_dict(
+                    dense_block.attn_cond.state_dict(),
+                    strict=True,
+                )
+            if moe_block.ffn_cond is not None:
+                if dense_block.ffn_cond is None:
+                    raise RuntimeError("Dense source block is missing ffn_cond.")
+                moe_block.ffn_cond.load_state_dict(
+                    dense_block.ffn_cond.state_dict(),
+                    strict=True,
+                )
+            if not isinstance(moe_block.ffn, SparseMoE) or not isinstance(
+                dense_block.ffn, SwiGLU
+            ):
+                raise RuntimeError(
+                    "Expected SparseMoE target block and SwiGLU dense source block."
+                )
+            moe_block.ffn.copy_dense_weights_(dense_block.ffn)
+
+        return self
 
     def count_parameters(self) -> tuple[int, int]:
         """Return total and trainable parameter counts."""

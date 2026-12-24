@@ -10,26 +10,36 @@ local NVMe scratch I/O:
     preflight   verify nvidia-smi, torch>=2.14.1,<3, CUDA sm_75+ AMP selection,
                 /content/drive/MyDrive mount writability, frozen pins, and
                 fast pytest checks
-    stage-data  sync a prepared dataset from Google Drive to local Colab NVMe
-                (/content/data/...), reusing verified files and checking Gate 2
-    smoke-g0    validate staged dataset contracts and execute a 2-step train +
-                checkpoint + --resume latest smoke check before Stage G1
-    train       launch or seamlessly --resume latest an auroralm.train stage
-                into a persistent Google Drive run directory across sessions
+    stage-data      sync a prepared dataset from Google Drive to local Colab NVMe
+                    (/content/data/...), reusing verified files and checking Gate 2
+    hydrate-smollm  stream deterministic HuggingFaceTB/smollm-corpus Parquet
+                    shards at pinned rev 3ba9d605774198c5868892d7a8deda78031a781f
+                    and hydrate Software Heritage python-edu blobs onto Drive
+    smoke-g0        validate staged dataset contracts and execute a 2-step train +
+                    checkpoint + --resume latest smoke check before Stage G1
+    train           launch or seamlessly --resume latest an auroralm.train stage
+                    into a persistent Google Drive run directory across sessions
 """
 
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
+import gzip
 import hashlib
+import importlib
 import json
 import os
+import random
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
-from collections.abc import Callable, Mapping, Sequence
+import time
+import urllib.error
+import urllib.request
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -46,6 +56,16 @@ FROZEN_TOKENIZER_FINGERPRINT = (
     "45cc10034fb48082d8c997c25a18a6d15f00f4b7335a231a1acdcf282030f14e"
 )
 FROZEN_ACTIVATION_CEILING = 0.6755945865328331
+FROZEN_SMOLLM_REVISION = "3ba9d605774198c5868892d7a8deda78031a781f"
+SMOLLM_HF_RESOLVE_BASE = (
+    "https://huggingface.co/datasets/HuggingFaceTB/smollm-corpus/resolve"
+)
+SWH_S3_CONTENT_BASE = "https://softwareheritage.s3.amazonaws.com/content"
+SMOLLM_PARQUET_SHARD_COUNTS: dict[str, int] = {
+    "fineweb-edu-dedup": 234,
+    "cosmopedia-v2": 104,
+    "python-edu": 2,
+}
 MINIMUM_TORCH_VERSION = (2, 14, 1)
 MAXIMUM_TORCH_MAJOR = 3
 MINIMUM_CUDA_CAPABILITY = (7, 5)
@@ -412,6 +432,636 @@ def stage_dataset_to_scratch(
     }
 
 
+def _default_download_file(
+    url: str,
+    destination: Path,
+    *,
+    attempts: int = 6,
+    timeout: int = 120,
+) -> None:
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = destination.with_name(f".{destination.name}.tmp")
+    delay = 1.5
+    for attempt in range(1, attempts + 1):
+        request = urllib.request.Request(
+            url,
+            headers={"User-Agent": "AuroraLM-colab-runner/1.0"},
+        )
+        try:
+            with (
+                urllib.request.urlopen(request, timeout=timeout) as response,
+                tmp_path.open("wb") as handle,
+            ):
+                while True:
+                    chunk = response.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    handle.write(chunk)
+                handle.flush()
+                os.fsync(handle.fileno())
+            tmp_path.replace(destination)
+            return
+        except urllib.error.HTTPError as exc:
+            if tmp_path.exists():
+                tmp_path.unlink()
+            retryable = exc.code == 429 or 500 <= exc.code < 600
+            if not retryable or attempt == attempts:
+                raise ColabRunnerError(f"HTTP {exc.code} downloading {url}") from exc
+        except (OSError, TimeoutError, urllib.error.URLError) as exc:
+            if tmp_path.exists():
+                tmp_path.unlink()
+            if attempt == attempts:
+                raise ColabRunnerError(f"Failed downloading {url}: {exc}") from exc
+        time.sleep(delay)
+        delay = min(delay * 2.0, 15.0)
+
+
+def _default_iter_parquet_rows(
+    parquet_path: Path,
+    columns: Sequence[str] | None = None,
+) -> Iterator[dict[str, Any]]:
+    try:
+        pq_mod: Any = importlib.import_module("pyarrow.parquet")
+    except ImportError as exc:
+        raise ColabRunnerError(
+            "pyarrow is required to read SmolLM Parquet shards."
+        ) from exc
+    pq_file = pq_mod.ParquetFile(str(parquet_path))
+    available = set(pq_file.schema_arrow.names)
+    selected_cols = (
+        [col for col in columns if col in available] if columns is not None else None
+    )
+    for batch in pq_file.iter_batches(batch_size=4096, columns=selected_cols):
+        for row in batch.to_pylist():
+            if isinstance(row, dict):
+                yield row
+
+
+def _default_fetch_swh_blob(
+    blob_id: str,
+    *,
+    attempts: int = 4,
+    timeout: int = 30,
+) -> bytes | None:
+    url = f"{SWH_S3_CONTENT_BASE}/{blob_id}"
+    delay = 0.5
+    for attempt in range(1, attempts + 1):
+        request = urllib.request.Request(
+            url,
+            headers={"User-Agent": "AuroraLM-colab-runner/1.0"},
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                raw = response.read()
+            if raw.startswith(b"\x1f\x8b"):
+                return gzip.decompress(raw)
+            return raw
+        except urllib.error.HTTPError as exc:
+            if exc.code in {403, 404}:
+                return None
+            retryable = exc.code == 429 or 500 <= exc.code < 600
+            if not retryable or attempt == attempts:
+                return None
+        except (OSError, TimeoutError, urllib.error.URLError, EOFError):
+            if attempt == attempts:
+                return None
+        time.sleep(delay)
+        delay = min(delay * 2.0, 4.0)
+    return None
+
+
+def _decode_source_bytes(raw: bytes, encoding_hint: Any) -> str:
+    enc = (
+        encoding_hint.strip()
+        if isinstance(encoding_hint, str) and encoding_hint.strip()
+        else "utf-8"
+    )
+    try:
+        return raw.decode(enc, errors="replace")
+    except LookupError:
+        return raw.decode("utf-8", errors="replace")
+
+
+def _verified_hydration_receipt(
+    shard_path: Path,
+    receipt_path: Path,
+    *,
+    config: str,
+    revision_sha: str,
+    seed: str,
+    min_score: int | None,
+    target_tokens: int,
+) -> dict[str, Any] | None:
+    if not shard_path.is_file() or not receipt_path.is_file():
+        return None
+    try:
+        receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(receipt, dict):
+        return None
+    expected_bytes = receipt.get("bytes")
+    expected_sha = receipt.get("sha256")
+    actual_tokens = receipt.get("actual_tokens")
+    if (
+        receipt.get("config") != config
+        or receipt.get("revision_sha") != revision_sha
+        or receipt.get("seed") != seed
+        or receipt.get("min_score") != min_score
+        or not isinstance(actual_tokens, int)
+        or actual_tokens < target_tokens
+        or not isinstance(expected_bytes, int)
+        or not isinstance(expected_sha, str)
+    ):
+        return None
+    if shard_path.stat().st_size != expected_bytes:
+        return None
+    if sha256_file(shard_path) != expected_sha:
+        return None
+    return receipt
+
+
+def _persist_hydrated_shard(
+    *,
+    scratch_jsonl: Path,
+    output_jsonl: Path,
+    receipt_path: Path,
+    config: str,
+    revision_sha: str,
+    seed: str,
+    min_score: int | None,
+    target_tokens: int,
+    actual_tokens: int,
+    row_count: int,
+) -> dict[str, Any]:
+    output_jsonl.parent.mkdir(parents=True, exist_ok=True)
+    byte_count = scratch_jsonl.stat().st_size
+    digest = sha256_file(scratch_jsonl)
+    tmp_out = output_jsonl.with_name(f".{output_jsonl.name}.tmp")
+    try:
+        shutil.copy2(scratch_jsonl, tmp_out)
+        if tmp_out.stat().st_size != byte_count or sha256_file(tmp_out) != digest:
+            raise ColabRunnerError(
+                f"Drive sync verification failed for {output_jsonl.name}."
+            )
+        tmp_out.replace(output_jsonl)
+    finally:
+        if tmp_out.exists():
+            tmp_out.unlink()
+        if scratch_jsonl.exists():
+            scratch_jsonl.unlink()
+
+    receipt = {
+        "actual_tokens": actual_tokens,
+        "bytes": byte_count,
+        "config": config,
+        "file": output_jsonl.name,
+        "min_score": min_score,
+        "revision_sha": revision_sha,
+        "row_count": row_count,
+        "seed": seed,
+        "sha256": digest,
+        "status": "hydrated",
+        "target_tokens": target_tokens,
+    }
+    receipt_path.write_text(
+        json.dumps(receipt, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+    return receipt
+
+
+def _coerce_positive_int(value: Any) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        return None
+    try:
+        parsed = int(value)
+    except ValueError:
+        return None
+    return parsed if parsed >= 1 else None
+
+
+def hydrate_smollm_shards(
+    *,
+    output_dir: Path,
+    scratch_dir: Path,
+    tokenizer_dir: Path = PROJECT_ROOT / "artifacts" / "aurora_bpe_8192_v1",
+    revision_sha: str = FROZEN_SMOLLM_REVISION,
+    seed: str = "aurora-smollm-v2",
+    fineweb_target_tokens: int = 200_000_000,
+    fineweb_min_score: int = 3,
+    cosmopedia_target_tokens: int = 60_000_000,
+    python_edu_target_tokens: int = 30_000_000,
+    python_edu_min_score: int = 4,
+    swh_workers: int = 32,
+    shard_counts: Mapping[str, int] = SMOLLM_PARQUET_SHARD_COUNTS,
+    download_file_fn: Callable[[str, Path], None] = _default_download_file,
+    iter_parquet_rows_fn: Callable[
+        [Path, Sequence[str] | None], Iterator[dict[str, Any]]
+    ] = _default_iter_parquet_rows,
+    fetch_swh_blob_fn: Callable[[str], bytes | None] = _default_fetch_swh_blob,
+) -> dict[str, Any]:
+    """Stream deterministic SmolLM Parquet slices and hydrate python-edu blobs."""
+    from auroralm.dataset import clean_code_text, clean_text
+    from auroralm.tokenizer import AuroraTokenizer
+
+    if swh_workers < 1:
+        raise ValueError("swh_workers must be at least 1.")
+    if (
+        fineweb_target_tokens < 0
+        or cosmopedia_target_tokens < 0
+        or python_edu_target_tokens < 0
+    ):
+        raise ValueError("Target token budgets must be non-negative.")
+    if (
+        fineweb_target_tokens == 0
+        and cosmopedia_target_tokens == 0
+        and python_edu_target_tokens == 0
+    ):
+        raise ValueError("At least one positive target token budget is required.")
+
+    output_dir = Path(output_dir)
+    scratch_dir = Path(scratch_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    scratch_dir.mkdir(parents=True, exist_ok=True)
+
+    results: dict[str, Any] = {}
+
+    # 1. FineWeb-Edu-Dedup
+    if fineweb_target_tokens > 0:
+        fw_out = output_dir / "fineweb_edu_dedup.jsonl"
+        fw_receipt_path = output_dir / "fineweb_edu_dedup.jsonl.receipt.json"
+        existing = _verified_hydration_receipt(
+            fw_out,
+            fw_receipt_path,
+            config="fineweb-edu-dedup",
+            revision_sha=revision_sha,
+            seed=seed,
+            min_score=fineweb_min_score,
+            target_tokens=fineweb_target_tokens,
+        )
+        if existing is not None:
+            results["fineweb-edu-dedup"] = {**existing, "status": "reused"}
+        else:
+            total_shards = int(shard_counts["fineweb-edu-dedup"])
+            indices = list(range(total_shards))
+            random.Random(f"{seed}:parquet:fineweb-edu-dedup").shuffle(indices)
+            fw_scratch = scratch_dir / "fineweb_edu_dedup.jsonl.building"
+            tokens = 0
+            rows_written = 0
+            next_report = 25_000_000
+            with fw_scratch.open("w", encoding="utf-8") as handle:
+                for shard_idx in indices:
+                    rel = (
+                        f"fineweb-edu-dedup/"
+                        f"train-{shard_idx:05d}-of-{total_shards:05d}.parquet"
+                    )
+                    url = f"{SMOLLM_HF_RESOLVE_BASE}/{revision_sha}/{rel}"
+                    local_pq = scratch_dir / f"fw_{shard_idx:05d}.parquet"
+                    _emit(f"[fineweb-edu-dedup] fetching {rel}...")
+                    try:
+                        download_file_fn(url, local_pq)
+                        for row in iter_parquet_rows_fn(
+                            local_pq,
+                            ("id", "text", "metadata"),
+                        ):
+                            meta = row.get("metadata")
+                            if not isinstance(meta, Mapping):
+                                continue
+                            if meta.get("language") not in (None, "en"):
+                                continue
+                            score_val = _coerce_positive_int(meta.get("int_score"))
+                            if score_val is None or score_val < fineweb_min_score:
+                                continue
+                            tok_count = _coerce_positive_int(meta.get("token_count"))
+                            if tok_count is None:
+                                continue
+                            raw_text = row.get("text")
+                            if not isinstance(raw_text, str) or not clean_text(
+                                raw_text
+                            ):
+                                continue
+                            payload = {
+                                "id": row.get("id"),
+                                "metadata": {
+                                    "int_score": score_val,
+                                    "language": meta.get("language", "en"),
+                                    "language_score": meta.get("language_score"),
+                                    "token_count": tok_count,
+                                },
+                                "text": raw_text,
+                            }
+                            handle.write(json.dumps(payload, ensure_ascii=False) + "\n")
+                            tokens += tok_count
+                            rows_written += 1
+                            if tokens >= next_report:
+                                _emit(
+                                    f"[fineweb-edu-dedup] {tokens:,}/"
+                                    f"{fineweb_target_tokens:,} tokens "
+                                    f"({rows_written:,} docs)"
+                                )
+                                next_report += 25_000_000
+                            if tokens >= fineweb_target_tokens:
+                                break
+                    finally:
+                        if local_pq.exists():
+                            local_pq.unlink()
+                    if tokens >= fineweb_target_tokens:
+                        break
+            if tokens < fineweb_target_tokens:
+                raise ColabRunnerError(
+                    f"fineweb-edu-dedup exhausted shards at {tokens:,}/"
+                    f"{fineweb_target_tokens:,} tokens."
+                )
+            results["fineweb-edu-dedup"] = _persist_hydrated_shard(
+                scratch_jsonl=fw_scratch,
+                output_jsonl=fw_out,
+                receipt_path=fw_receipt_path,
+                config="fineweb-edu-dedup",
+                revision_sha=revision_sha,
+                seed=seed,
+                min_score=fineweb_min_score,
+                target_tokens=fineweb_target_tokens,
+                actual_tokens=tokens,
+                row_count=rows_written,
+            )
+
+    # 2. Cosmopedia-v2
+    if cosmopedia_target_tokens > 0:
+        cp_out = output_dir / "cosmopedia_v2.jsonl"
+        cp_receipt_path = output_dir / "cosmopedia_v2.jsonl.receipt.json"
+        existing = _verified_hydration_receipt(
+            cp_out,
+            cp_receipt_path,
+            config="cosmopedia-v2",
+            revision_sha=revision_sha,
+            seed=seed,
+            min_score=None,
+            target_tokens=cosmopedia_target_tokens,
+        )
+        if existing is not None:
+            results["cosmopedia-v2"] = {**existing, "status": "reused"}
+        else:
+            total_shards = int(shard_counts["cosmopedia-v2"])
+            indices = list(range(total_shards))
+            random.Random(f"{seed}:parquet:cosmopedia-v2").shuffle(indices)
+            cp_scratch = scratch_dir / "cosmopedia_v2.jsonl.building"
+            tokens = 0
+            rows_written = 0
+            next_report = 15_000_000
+            with cp_scratch.open("w", encoding="utf-8") as handle:
+                for shard_idx in indices:
+                    rel = (
+                        f"cosmopedia-v2/"
+                        f"train-{shard_idx:05d}-of-{total_shards:05d}.parquet"
+                    )
+                    url = f"{SMOLLM_HF_RESOLVE_BASE}/{revision_sha}/{rel}"
+                    local_pq = scratch_dir / f"cp_{shard_idx:05d}.parquet"
+                    _emit(f"[cosmopedia-v2] fetching {rel}...")
+                    try:
+                        download_file_fn(url, local_pq)
+                        for row in iter_parquet_rows_fn(
+                            local_pq,
+                            (
+                                "text",
+                                "token_length",
+                                "audience",
+                                "format",
+                                "seed_data",
+                            ),
+                        ):
+                            tok_count = _coerce_positive_int(row.get("token_length"))
+                            if tok_count is None:
+                                continue
+                            raw_text = row.get("text")
+                            if not isinstance(raw_text, str) or not clean_text(
+                                raw_text
+                            ):
+                                continue
+                            payload = {
+                                "audience": row.get("audience"),
+                                "format": row.get("format"),
+                                "seed_data": row.get("seed_data"),
+                                "text": raw_text,
+                                "token_length": tok_count,
+                            }
+                            handle.write(json.dumps(payload, ensure_ascii=False) + "\n")
+                            tokens += tok_count
+                            rows_written += 1
+                            if tokens >= next_report:
+                                _emit(
+                                    f"[cosmopedia-v2] {tokens:,}/"
+                                    f"{cosmopedia_target_tokens:,} tokens "
+                                    f"({rows_written:,} docs)"
+                                )
+                                next_report += 15_000_000
+                            if tokens >= cosmopedia_target_tokens:
+                                break
+                    finally:
+                        if local_pq.exists():
+                            local_pq.unlink()
+                    if tokens >= cosmopedia_target_tokens:
+                        break
+            if tokens < cosmopedia_target_tokens:
+                raise ColabRunnerError(
+                    f"cosmopedia-v2 exhausted shards at {tokens:,}/"
+                    f"{cosmopedia_target_tokens:,} tokens."
+                )
+            results["cosmopedia-v2"] = _persist_hydrated_shard(
+                scratch_jsonl=cp_scratch,
+                output_jsonl=cp_out,
+                receipt_path=cp_receipt_path,
+                config="cosmopedia-v2",
+                revision_sha=revision_sha,
+                seed=seed,
+                min_score=None,
+                target_tokens=cosmopedia_target_tokens,
+                actual_tokens=tokens,
+                row_count=rows_written,
+            )
+
+    # 3. Python-Edu (hydrated from Software Heritage public S3)
+    if python_edu_target_tokens > 0:
+        py_out = output_dir / "python_edu_hydrated.jsonl"
+        py_receipt_path = output_dir / "python_edu_hydrated.jsonl.receipt.json"
+        existing = _verified_hydration_receipt(
+            py_out,
+            py_receipt_path,
+            config="python-edu",
+            revision_sha=revision_sha,
+            seed=seed,
+            min_score=python_edu_min_score,
+            target_tokens=python_edu_target_tokens,
+        )
+        if existing is not None:
+            results["python-edu"] = {**existing, "status": "reused"}
+        else:
+            tokenizer = AuroraTokenizer.load(Path(tokenizer_dir))
+            total_shards = int(shard_counts["python-edu"])
+            indices = list(range(total_shards))
+            random.Random(f"{seed}:parquet:python-edu").shuffle(indices)
+            py_scratch = scratch_dir / "python_edu_hydrated.jsonl.building"
+            tokens = 0
+            rows_written = 0
+            skipped_blobs = 0
+            next_report = 5_000_000
+
+            def _hydrate_candidate(
+                candidate: dict[str, Any],
+            ) -> dict[str, Any] | None:
+                inline_text = candidate.get("text")
+                if isinstance(inline_text, str) and inline_text.strip():
+                    cleaned = clean_code_text(inline_text)
+                else:
+                    raw_blob = fetch_swh_blob_fn(str(candidate["blob_id"]))
+                    if raw_blob is None:
+                        return None
+                    decoded = _decode_source_bytes(
+                        raw_blob,
+                        candidate.get("src_encoding"),
+                    )
+                    cleaned = clean_code_text(decoded)
+                if not cleaned:
+                    return None
+                tok_count = candidate.get("token_count")
+                if not isinstance(tok_count, int) or tok_count < 1:
+                    tok_count = len(tokenizer.encode(cleaned, add_special_tokens=False))
+                if tok_count < 1:
+                    return None
+                return {
+                    "blob_id": candidate["blob_id"],
+                    "int_score": candidate["int_score"],
+                    "repo_name": candidate.get("repo_name"),
+                    "text": cleaned,
+                    "token_count": tok_count,
+                }
+
+            with (
+                py_scratch.open("w", encoding="utf-8") as handle,
+                concurrent.futures.ThreadPoolExecutor(max_workers=swh_workers) as pool,
+            ):
+                for shard_idx in indices:
+                    rel = (
+                        f"python-edu/"
+                        f"train-{shard_idx:05d}-of-{total_shards:05d}.parquet"
+                    )
+                    url = f"{SMOLLM_HF_RESOLVE_BASE}/{revision_sha}/{rel}"
+                    local_pq = scratch_dir / f"py_{shard_idx:05d}.parquet"
+                    _emit(f"[python-edu] fetching metadata {rel}...")
+                    candidates: list[dict[str, Any]] = []
+                    try:
+                        download_file_fn(url, local_pq)
+                        for row in iter_parquet_rows_fn(
+                            local_pq,
+                            (
+                                "blob_id",
+                                "repo_name",
+                                "int_score",
+                                "metadata",
+                                "token_count",
+                                "token_length",
+                                "src_encoding",
+                                "text",
+                            ),
+                        ):
+                            meta = row.get("metadata")
+                            meta_map = meta if isinstance(meta, Mapping) else {}
+                            raw_score = row.get(
+                                "int_score",
+                                meta_map.get("int_score"),
+                            )
+                            score_val = _coerce_positive_int(raw_score)
+                            if score_val is None or score_val < python_edu_min_score:
+                                continue
+                            blob_id = row.get("blob_id")
+                            if not isinstance(blob_id, str) or not blob_id.strip():
+                                continue
+                            raw_tok = (
+                                row.get("token_count")
+                                if row.get("token_count") is not None
+                                else row.get(
+                                    "token_length",
+                                    meta_map.get("token_count"),
+                                )
+                            )
+                            candidates.append(
+                                {
+                                    "blob_id": blob_id.strip(),
+                                    "int_score": score_val,
+                                    "repo_name": row.get("repo_name"),
+                                    "src_encoding": row.get("src_encoding"),
+                                    "text": row.get("text"),
+                                    "token_count": _coerce_positive_int(raw_tok),
+                                }
+                            )
+                    finally:
+                        if local_pq.exists():
+                            local_pq.unlink()
+
+                    random.Random(f"{seed}:rows:python-edu:{shard_idx}").shuffle(
+                        candidates
+                    )
+                    _emit(
+                        f"[python-edu] hydrating from {len(candidates):,} "
+                        f"score>={python_edu_min_score} candidates "
+                        f"(workers={swh_workers})..."
+                    )
+                    chunk_size = 512
+                    for start in range(0, len(candidates), chunk_size):
+                        chunk = candidates[start : start + chunk_size]
+                        for hydrated in pool.map(_hydrate_candidate, chunk):
+                            if hydrated is None:
+                                skipped_blobs += 1
+                                continue
+                            handle.write(
+                                json.dumps(hydrated, ensure_ascii=False) + "\n"
+                            )
+                            tokens += int(hydrated["token_count"])
+                            rows_written += 1
+                            if tokens >= next_report:
+                                _emit(
+                                    f"[python-edu] {tokens:,}/"
+                                    f"{python_edu_target_tokens:,} tokens "
+                                    f"({rows_written:,} files, "
+                                    f"skipped={skipped_blobs:,})"
+                                )
+                                next_report += 5_000_000
+                            if tokens >= python_edu_target_tokens:
+                                break
+                        if tokens >= python_edu_target_tokens:
+                            break
+                    if tokens >= python_edu_target_tokens:
+                        break
+            if tokens < python_edu_target_tokens:
+                raise ColabRunnerError(
+                    f"python-edu exhausted candidates at {tokens:,}/"
+                    f"{python_edu_target_tokens:,} tokens."
+                )
+            persisted = _persist_hydrated_shard(
+                scratch_jsonl=py_scratch,
+                output_jsonl=py_out,
+                receipt_path=py_receipt_path,
+                config="python-edu",
+                revision_sha=revision_sha,
+                seed=seed,
+                min_score=python_edu_min_score,
+                target_tokens=python_edu_target_tokens,
+                actual_tokens=tokens,
+                row_count=rows_written,
+            )
+            results["python-edu"] = {
+                **persisted,
+                "skipped_blobs": skipped_blobs,
+            }
+
+    return {
+        "output_dir": str(output_dir),
+        "revision_sha": revision_sha,
+        "seed": seed,
+        "shards": results,
+    }
+
+
 def run_stage_g0_smoke(
     *,
     dataset_dir: Path,
@@ -615,7 +1265,7 @@ def prepare_resumable_run_dir(
 
 
 def _strip_init_from_args(args: Sequence[str]) -> list[str]:
-    """Remove --init-from flags when switching an interrupted phase to --resume."""
+    """Remove --init-from and --upcycle-dense-to-moe flags when switching to --resume."""
     filtered: list[str] = []
     skip_next = False
     for token in args:
@@ -626,6 +1276,8 @@ def _strip_init_from_args(args: Sequence[str]) -> list[str]:
             skip_next = True
             continue
         if token.startswith("--init-from="):
+            continue
+        if token == "--upcycle-dense-to-moe":
             continue
         filtered.append(token)
     return filtered
@@ -770,6 +1422,37 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Skip frozen v4 stateful_turns.jsonl SHA-256 and Gate 2 checks.",
     )
 
+    hydrate = subparsers.add_parser(
+        "hydrate-smollm",
+        help=(
+            "Stream deterministic HuggingFaceTB/smollm-corpus Parquet slices "
+            "and hydrate Software Heritage python-edu blobs onto Google Drive."
+        ),
+    )
+    hydrate.add_argument(
+        "--output-dir",
+        type=Path,
+        default=DEFAULT_DRIVE_ROOT / "AuroraLM_data" / "shards",
+    )
+    hydrate.add_argument(
+        "--scratch-dir",
+        type=Path,
+        default=Path("/content/smollm_scratch"),
+    )
+    hydrate.add_argument(
+        "--tokenizer-dir",
+        type=Path,
+        default=PROJECT_ROOT / "artifacts" / "aurora_bpe_8192_v1",
+    )
+    hydrate.add_argument("--revision-sha", default=FROZEN_SMOLLM_REVISION)
+    hydrate.add_argument("--seed", default="aurora-smollm-v2")
+    hydrate.add_argument("--fineweb-target-tokens", type=int, default=200_000_000)
+    hydrate.add_argument("--fineweb-min-score", type=int, default=3)
+    hydrate.add_argument("--cosmopedia-target-tokens", type=int, default=60_000_000)
+    hydrate.add_argument("--python-edu-target-tokens", type=int, default=30_000_000)
+    hydrate.add_argument("--python-edu-min-score", type=int, default=4)
+    hydrate.add_argument("--swh-workers", type=int, default=32)
+
     smoke = subparsers.add_parser(
         "smoke-g0",
         help="Validate Stage G0 dataset contracts and run a 2-step train/resume smoke test.",
@@ -870,6 +1553,23 @@ def main(argv: Sequence[str] | None = None) -> int:
                 expected_stateful_sha256=expected_sha,
             )
             _emit(json.dumps(summary, indent=2, sort_keys=True))
+            return 0
+
+        if args.subcommand == "hydrate-smollm":
+            hydration = hydrate_smollm_shards(
+                output_dir=args.output_dir,
+                scratch_dir=args.scratch_dir,
+                tokenizer_dir=args.tokenizer_dir,
+                revision_sha=args.revision_sha,
+                seed=args.seed,
+                fineweb_target_tokens=args.fineweb_target_tokens,
+                fineweb_min_score=args.fineweb_min_score,
+                cosmopedia_target_tokens=args.cosmopedia_target_tokens,
+                python_edu_target_tokens=args.python_edu_target_tokens,
+                python_edu_min_score=args.python_edu_min_score,
+                swh_workers=args.swh_workers,
+            )
+            _emit(json.dumps(hydration, indent=2, sort_keys=True))
             return 0
 
         if args.subcommand == "smoke-g0":

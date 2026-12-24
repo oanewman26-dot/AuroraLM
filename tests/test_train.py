@@ -12,8 +12,14 @@ import torch
 
 from auroralm.config import (
     ACTIVATION_CEILING,
+    CONTROL_SMALL,
+    CONTROL_SMALL_8K,
     MOE_PILOT,
+    MOE_SMALL,
+    MOE_SMALL_8K,
     REGULATOR_NAMES,
+    SMALL,
+    SMALL_8K,
     AuroraLMConfig,
 )
 from auroralm.dataset import (
@@ -820,6 +826,33 @@ class TestTrainingPipeline(unittest.TestCase):
         self.assertEqual(parsed.state_prior_scale, 0.15)
         self.assertEqual(parsed.dense_ablation_receipt, Path("runs/dense_pilot"))
 
+    def test_stage_g4_small_presets_cli_and_pinned_8k_tokenizer_contract(self) -> None:
+        from auroralm.train import _UPCYCLE_SHARED_MODEL_KEYS, validate_model_config
+
+        expected = {
+            "small": SMALL,
+            "control_small": CONTROL_SMALL,
+            "moe_small": MOE_SMALL,
+            "small_8k": SMALL_8K,
+            "control_small_8k": CONTROL_SMALL_8K,
+            "moe_small_8k": MOE_SMALL_8K,
+        }
+        for preset_name, preset_cfg in expected.items():
+            self.assertIs(MODEL_CONFIG_PRESETS[preset_name], preset_cfg)
+            validate_model_config(preset_cfg)
+            parsed = _build_parser().parse_args(
+                ["--run-dir", f"runs/{preset_name}", "--model-config", preset_name]
+            )
+            self.assertEqual(parsed.model_config, preset_name)
+
+        pinned_tokenizer = AuroraTokenizer.load(Path("artifacts/aurora_bpe_8192_v1"))
+        for cfg_8k in (SMALL_8K, CONTROL_SMALL_8K, MOE_SMALL_8K):
+            pinned_tokenizer.validate_config(cfg_8k)
+
+        for key in _UPCYCLE_SHARED_MODEL_KEYS:
+            self.assertEqual(getattr(SMALL_8K, key), getattr(MOE_SMALL_8K, key))
+            self.assertEqual(getattr(SMALL, key), getattr(MOE_SMALL, key))
+
     def test_moe_training_reduces_loss_updates_experts_and_keeps_pure_ce_eval(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -1623,6 +1656,379 @@ class TestTrainingPipeline(unittest.TestCase):
                         "torch_cuda": "invalid",
                     }
                 )
+
+    def test_dense_to_moe_upcycle_preserves_step0_breaks_symmetry_and_resumes(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (
+                dataset_dir,
+                tokenizer_dir,
+                conditioned_config,
+                report_path,
+            ) = _write_state_conditioned_fixture(root)
+            dense_config = replace(
+                conditioned_config,
+                name="test_dense_upcycle_src",
+                num_layers=2,
+                num_experts=0,
+            )
+            device = torch.device("cpu")
+
+            dense_dir = root / "dense_converged"
+            dense_result = run_training(
+                model_config=dense_config,
+                dataset_dir=dataset_dir,
+                tokenizer_dir=tokenizer_dir,
+                run_dir=dense_dir,
+                settings=_tiny_settings(
+                    max_steps=16,
+                    max_lr=1e-2,
+                    min_lr=5e-3,
+                    training_mode=STATE_CONDITIONED_MIX_MODE,
+                    state_mix_ratio=0.50,
+                ),
+                device=device,
+                eval_every=16,
+                eval_batches=4,
+                checkpoint_every=16,
+                readiness_report_path=report_path,
+            )
+            dense_ablation = dense_result["last_metrics"]["val_log_ppl"]
+            self.assertLess(dense_ablation["correct_state"], dense_ablation["no_state"])
+            self.assertLess(
+                dense_ablation["correct_state"],
+                dense_ablation["shuffled_state"],
+            )
+
+            moe_config = replace(
+                dense_config,
+                name="test_moe_upcycled",
+                num_experts=4,
+                top_k_experts=2,
+                aux_loss_weight=0.05,
+                router_z_loss_weight=0.005,
+                state_prior_scale=0.15,
+            )
+            upcycle_settings = _tiny_settings(
+                max_steps=4,
+                seed=777,
+                max_lr=1e-2,
+                min_lr=2e-3,
+                training_mode=STATE_CONDITIONED_MIX_MODE,
+                state_mix_ratio=0.50,
+            )
+
+            # Evaluate the dense checkpoint with the exact permutation_seed used by
+            # the upcycled run's step-0 initial_val_log_ppl check.
+            tokenizer = AuroraTokenizer.load(tokenizer_dir)
+            val_stateful = build_stateful_dataset(
+                dataset_dir / "stateful_turns.jsonl",
+                tokenizer,
+                "validation",
+                context_length=dense_config.context_length,
+            )
+            dense_ckpt = torch.load(
+                dense_dir / "step_00000016.pt",
+                map_location="cpu",
+                weights_only=False,
+            )
+            dense_eval_model = AuroraLM(dense_config).eval()
+            dense_eval_model.load_state_dict(dense_ckpt["model_state"], strict=True)
+            expected_step0_ablation = evaluate_state_ablations(
+                dense_eval_model,
+                val_stateful,
+                batch_size=min(upcycle_settings.batch_size, len(val_stateful)),
+                max_batches=4,
+                device=device,
+                amp="none",
+                permutation_seed=upcycle_settings.seed + 10_000,
+            )
+
+            upcycled_dir = root / "moe_upcycled_full"
+            upcycled = run_training(
+                model_config=moe_config,
+                dataset_dir=dataset_dir,
+                tokenizer_dir=tokenizer_dir,
+                run_dir=upcycled_dir,
+                settings=upcycle_settings,
+                device=device,
+                eval_every=1,
+                eval_batches=4,
+                checkpoint_every=1,
+                init_from=dense_dir,
+                upcycle_dense_to_moe=True,
+                readiness_report_path=report_path,
+                dense_ablation_receipt_path=dense_dir,
+            )
+            self.assertEqual(upcycled["completed_steps"], 4)
+            self.assertEqual(
+                upcycled["initialization"]["kind"],
+                "dense_to_moe_upcycle",
+            )
+            self.assertEqual(upcycled["initialization"]["source_completed_steps"], 16)
+            self.assertEqual(upcycled["initialization"]["target_num_experts"], 4)
+
+            run_config = json.loads(
+                (upcycled_dir / "run_config.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(run_config["initialization"], upcycled["initialization"])
+
+            for arm_key in ("no_state", "correct_state", "shuffled_state"):
+                self.assertAlmostEqual(
+                    upcycled["initial_val_log_ppl"][arm_key],
+                    expected_step0_ablation[arm_key],
+                    places=5,
+                )
+
+            step1_ckpt = torch.load(
+                upcycled_dir / "step_00000001.pt",
+                map_location="cpu",
+                weights_only=False,
+            )
+            step4_ckpt = torch.load(
+                upcycled_dir / "step_00000004.pt",
+                map_location="cpu",
+                weights_only=False,
+            )
+            expert0_gate = step4_ckpt["model_state"][
+                "blocks.0.ffn.expert_pool.experts.0.gate.weight"
+            ]
+            expert1_gate = step4_ckpt["model_state"][
+                "blocks.0.ffn.expert_pool.experts.1.gate.weight"
+            ]
+            self.assertFalse(torch.allclose(expert0_gate, expert1_gate, atol=1e-7))
+
+            router_delta = float(
+                (
+                    step4_ckpt["model_state"]["blocks.0.ffn.router.token_router.weight"]
+                    - step1_ckpt["model_state"][
+                        "blocks.0.ffn.router.token_router.weight"
+                    ]
+                )
+                .abs()
+                .sum()
+                .item()
+            )
+            routing_head_delta = float(
+                (
+                    step4_ckpt["model_state"]["state_encoder.routing_head.weight"]
+                    - step1_ckpt["model_state"]["state_encoder.routing_head.weight"]
+                )
+                .abs()
+                .sum()
+                .item()
+            )
+            self.assertGreater(router_delta, 0.0)
+            self.assertGreater(routing_head_delta, 0.0)
+
+            # Interrupted upcycled run resumes byte-identically with --resume latest.
+            resumed_dir = root / "moe_upcycled_resumed"
+            run_training(
+                model_config=moe_config,
+                dataset_dir=dataset_dir,
+                tokenizer_dir=tokenizer_dir,
+                run_dir=resumed_dir,
+                settings=upcycle_settings,
+                device=device,
+                eval_every=1,
+                eval_batches=4,
+                checkpoint_every=1,
+                init_from=dense_dir,
+                upcycle_dense_to_moe=True,
+                stop_after_step=2,
+                readiness_report_path=report_path,
+                dense_ablation_receipt_path=dense_dir,
+            )
+            resumed = run_training(
+                model_config=moe_config,
+                dataset_dir=dataset_dir,
+                tokenizer_dir=tokenizer_dir,
+                run_dir=resumed_dir,
+                settings=upcycle_settings,
+                device=device,
+                eval_every=1,
+                eval_batches=4,
+                checkpoint_every=1,
+                resume="latest",
+                readiness_report_path=report_path,
+                dense_ablation_receipt_path=dense_dir,
+            )
+            self.assertEqual(resumed["completed_steps"], 4)
+            self.assertEqual(
+                resumed["initialization"]["kind"],
+                "dense_to_moe_upcycle",
+            )
+            resumed_ckpt = torch.load(
+                resumed_dir / "step_00000004.pt",
+                map_location="cpu",
+                weights_only=False,
+            )
+            for name, expected in step4_ckpt["model_state"].items():
+                self.assertTrue(
+                    torch.equal(expected, resumed_ckpt["model_state"][name]),
+                    name,
+                )
+
+    def test_dense_to_moe_upcycle_rejects_invalid_cli_and_mismatched_contracts(self):
+        default_parsed = _build_parser().parse_args(["--run-dir", "runs/tmp"])
+        self.assertFalse(default_parsed.upcycle_dense_to_moe)
+        upcycle_parsed = _build_parser().parse_args(
+            [
+                "--run-dir",
+                "runs/tmp",
+                "--model-config",
+                "moe_pilot",
+                "--init-from",
+                "runs/dense_base",
+                "--upcycle-dense-to-moe",
+            ]
+        )
+        self.assertTrue(upcycle_parsed.upcycle_dense_to_moe)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            dataset_dir, tokenizer_dir, dense_config = _write_training_fixture(root)
+            dense_config = replace(dense_config, state_size=4, state_hidden_dim=8)
+            moe_config = replace(
+                dense_config,
+                name="test_moe_contract",
+                num_experts=4,
+                top_k_experts=2,
+            )
+            device = torch.device("cpu")
+
+            dense_dir = root / "dense_source"
+            run_training(
+                model_config=dense_config,
+                dataset_dir=dataset_dir,
+                tokenizer_dir=tokenizer_dir,
+                run_dir=dense_dir,
+                settings=_tiny_settings(max_steps=1),
+                device=device,
+                eval_every=1,
+                eval_batches=1,
+                checkpoint_every=1,
+            )
+
+            moe_source_dir = root / "moe_source"
+            run_training(
+                model_config=moe_config,
+                dataset_dir=dataset_dir,
+                tokenizer_dir=tokenizer_dir,
+                run_dir=moe_source_dir,
+                settings=_tiny_settings(max_steps=1),
+                device=device,
+                eval_every=1,
+                eval_batches=1,
+                checkpoint_every=1,
+            )
+
+            # Without --upcycle-dense-to-moe, strict model_config equality holds.
+            with self.assertRaisesRegex(
+                ContractError,
+                "model configuration has drifted",
+            ):
+                run_training(
+                    model_config=moe_config,
+                    dataset_dir=dataset_dir,
+                    tokenizer_dir=tokenizer_dir,
+                    run_dir=root / "missing_flag",
+                    settings=_tiny_settings(max_steps=1),
+                    device=device,
+                    eval_every=1,
+                    eval_batches=1,
+                    checkpoint_every=1,
+                    init_from=dense_dir,
+                )
+
+            # Requires --init-from and forbids --resume.
+            with self.assertRaisesRegex(ValueError, "requires --init-from"):
+                run_training(
+                    model_config=moe_config,
+                    dataset_dir=dataset_dir,
+                    tokenizer_dir=tokenizer_dir,
+                    run_dir=root / "no_init_from",
+                    settings=_tiny_settings(max_steps=1),
+                    device=device,
+                    eval_every=1,
+                    eval_batches=1,
+                    checkpoint_every=1,
+                    upcycle_dense_to_moe=True,
+                )
+            with self.assertRaisesRegex(ValueError, "mutually exclusive"):
+                run_training(
+                    model_config=moe_config,
+                    dataset_dir=dataset_dir,
+                    tokenizer_dir=tokenizer_dir,
+                    run_dir=moe_source_dir,
+                    settings=_tiny_settings(max_steps=2),
+                    device=device,
+                    eval_every=1,
+                    eval_batches=1,
+                    checkpoint_every=1,
+                    resume="latest",
+                    upcycle_dense_to_moe=True,
+                )
+
+            # Fails closed if target is dense (num_experts == 0).
+            with self.assertRaisesRegex(ContractError, "requires an MoE target model"):
+                run_training(
+                    model_config=dense_config,
+                    dataset_dir=dataset_dir,
+                    tokenizer_dir=tokenizer_dir,
+                    run_dir=root / "dense_target",
+                    settings=_tiny_settings(max_steps=1),
+                    device=device,
+                    eval_every=1,
+                    eval_batches=1,
+                    checkpoint_every=1,
+                    init_from=dense_dir,
+                    upcycle_dense_to_moe=True,
+                )
+
+            # Fails closed if source is already MoE.
+            with self.assertRaisesRegex(
+                ContractError,
+                "requires a dense source checkpoint",
+            ):
+                run_training(
+                    model_config=moe_config,
+                    dataset_dir=dataset_dir,
+                    tokenizer_dir=tokenizer_dir,
+                    run_dir=root / "moe_to_moe",
+                    settings=_tiny_settings(max_steps=1),
+                    device=device,
+                    eval_every=1,
+                    eval_batches=1,
+                    checkpoint_every=1,
+                    init_from=moe_source_dir,
+                    upcycle_dense_to_moe=True,
+                )
+
+            # Fails closed if hidden_size or state_size differs.
+            for idx, bad_target in enumerate(
+                (
+                    replace(moe_config, hidden_size=32),
+                    replace(moe_config, state_size=8),
+                )
+            ):
+                with self.assertRaisesRegex(
+                    ContractError,
+                    "backbone/state configuration does not match",
+                ):
+                    run_training(
+                        model_config=bad_target,
+                        dataset_dir=dataset_dir,
+                        tokenizer_dir=tokenizer_dir,
+                        run_dir=root / f"bad_dim_{idx}",
+                        settings=_tiny_settings(max_steps=1),
+                        device=device,
+                        eval_every=1,
+                        eval_batches=1,
+                        checkpoint_every=1,
+                        init_from=dense_dir,
+                        upcycle_dense_to_moe=True,
+                    )
 
 
 def _state_conditioned_row(

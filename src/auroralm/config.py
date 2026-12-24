@@ -313,3 +313,53 @@ CONTROL_PILOT = AuroraLMConfig(
         "num_experts": 0,
     }
 )
+
+CONTROL_SMALL = AuroraLMConfig(
+    **{
+        **SMALL.__dict__,
+        "name": "control_small",
+        "state_size": 0,
+        "state_hidden_dim": 0,
+        "num_experts": 0,
+    }
+)
+
+MOE_SMALL = AuroraLMConfig(
+    **{
+        **SMALL.__dict__,
+        "name": "moe_small",
+        "num_experts": 8,
+        "top_k_experts": 2,
+        "expert_capacity_factor": 1.0,
+    }
+)
+
+# 8,192-vocab SMALL presets compatible with artifacts/aurora_bpe_8192_v1 so
+# cross-entropy nats and perplexity remain directly comparable with PILOT.
+SMALL_8K = AuroraLMConfig(
+    **{
+        **SMALL.__dict__,
+        "name": "small_8k",
+        "vocab_size": PILOT.vocab_size,
+    }
+)
+
+CONTROL_SMALL_8K = AuroraLMConfig(
+    **{
+        **SMALL_8K.__dict__,
+        "name": "control_small_8k",
+        "state_size": 0,
+        "state_hidden_dim": 0,
+        "num_experts": 0,
+    }
+)
+
+MOE_SMALL_8K = AuroraLMConfig(
+    **{
+        **SMALL_8K.__dict__,
+        "name": "moe_small_8k",
+        "num_experts": 8,
+        "top_k_experts": 2,
+        "expert_capacity_factor": 1.0,
+    }
+)
