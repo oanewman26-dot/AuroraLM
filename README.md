@@ -24,11 +24,13 @@ component within that wider system, not the whole mind.
 > transformer core with function-preserving dense-to-MoE sparse upcycling, the
 > `aurora-state-171-effective/v4` state and 11-regulator contract, frozen
 > tokenizer and activation-calibration artefacts, the Google Colab T4 GPU
-> execution runner, 217 automated contract and policy tests, and replicated
+> execution runner, 220 automated contract and policy tests, replicated
 > 3-seed dense ([docs/STAGE_G2_ABLATION_REPORT.md](docs/STAGE_G2_ABLATION_REPORT.md)),
 > from-scratch Sparse-MoE ([docs/STAGE_G3_MOE_ABLATION_REPORT.md](docs/STAGE_G3_MOE_ABLATION_REPORT.md)),
 > and upcycled Sparse-MoE ([docs/STAGE_G3_5_UPCYCLED_MOE_REPORT.md](docs/STAGE_G3_5_UPCYCLED_MOE_REPORT.md))
-> ablation reports. It does not ship pretrained model weights or claim
+> ablation reports, and the `250M`-token Stage G1 convergence & Gate 1
+> capacity-floor report ([docs/STAGE_G1_250M_READINESS_REPORT.md](docs/STAGE_G1_250M_READINESS_REPORT.md)).
+> It does not ship pretrained model weights or claim
 > production readiness. See [docs/STATUS.md](docs/STATUS.md) and
 > [research boundaries](docs/EXPERIMENTAL_PLAN.md#research-boundaries).
 
@@ -263,7 +265,7 @@ automated agents are in [AGENTS.md](AGENTS.md).
 | `scripts/colab_runner.py` | Disconnect-resilient Google Colab T4/L4/A100 bootstrap, pre-flight, NVMe staging and resume runner |
 | `scripts/check_commit.py` | Commit-subject check used by CI and the commit hook |
 | `scripts/venv_hook.py` | Runs local git hook tools from `.venv` regardless of `PATH` |
-| `tests/` | 217-test suite covering architecture, contracts, training, MoE, Colab tooling and repository policy |
+| `tests/` | 220-test suite covering architecture, contracts, training, MoE, Colab tooling and repository policy |
 | `tests/test_smoke.py` | Ten model and architecture checks |
 | `tests/test_tokenizer.py` | Nine tokenizer contract checks |
 | `tests/test_moe_router.py` | Six router checks |
@@ -312,19 +314,30 @@ is in [docs/GPU_TRAINING_SCHEDULE.md](docs/GPU_TRAINING_SCHEDULE.md):
   across `6/6` runs), whereas additive sequence-uniform `state_prior_scale=0.15`
   was null versus `0.0` (`+0.000422` nats mean) on top of pre-router AdaLN
   conditioning.
+- **Stage G1 (`250M`-token upgrade) & Gate 1 capacity-floor audit
+  ([docs/STAGE_G1_250M_READINESS_REPORT.md](docs/STAGE_G1_250M_READINESS_REPORT.md)):**
+  expanded general pretraining `28.8x` (`~281.83M` packed tokens: `175M`
+  FineWeb-Edu, `50M` Cosmopedia-v2, and `25M` SWH-hydrated Python-Edu),
+  eliminating post-step-5000 overfitting across `16,000 + 2,500` steps and
+  halving general validation perplexity (`77.67` → `38.60`, `0 / 778` 16-word
+  shingle matches, `Gate 2: PASS`). Blinded human Gate 1 scoring (`0.42 / 1.17 /
+  0.75` candidate vs `>= 2.5` threshold; `Gate 1: NOT_READY`) demonstrated that
+  open-ended multi-clause semantic coherence at `~30.5` unique tokens/parameter
+  is strictly capacity-bound by `PILOT`'s `8.35M`-parameter (`d_model=256`,
+  `6`-layer) backbone rather than data-starved.
 
 The experimental design and research boundaries are in
 [docs/EXPERIMENTAL_PLAN.md](docs/EXPERIMENTAL_PLAN.md), and the longer
 architectural roadmap is in
 [AuroraLM - State-Driven MoE Roadmap](./docs/AuroraLM%20-%20State-Driven%20MoE%20Roadmap.txt).
 
-Next public milestones before Stage G4 (`SMALL`, `~124M` parameters, `2,048` context):
+Next public milestones for Stage G4 (`SMALL`, `d_model=768`, `12` layers):
 
-- expand general pretraining from the `9.8M`-token slice to the `250M`-token
-  FineWeb-Edu + Cosmopedia-v2 + Python-Edu mixture so Stage G1 clears Gate 1
-  (`>= 2.5` blinded semantic threshold) without `--allow-not-ready-gate1`;
-- replicate dense Stage G2 and sparse-upcycled Stage G3.5 on the Gate-1-cleared
-  `250M`-token base before authorising Stage G4 (`SMALL`) scale-up.
+- wire `SMALL` and its stateless `CONTROL_SMALL` counterpart into the training
+  CLI and pretrain on `pilot_gpu_250m_v4` to test clearing Readiness Gate 1
+  (`>= 2.5`) without `--allow-not-ready-gate1`;
+- replicate dense state-conditioning and sparse-upcycled MoE ablations on the
+  Gate-1-cleared `SMALL` backbone.
 
 ## License and contact
 

@@ -177,3 +177,37 @@ Total:                    65 passed
   `MoERouter` executes. Expanding the `9.8M`-token general slice to `250M`
   general + Python-Edu tokens remains required to clear Readiness Gate 1
   (`>= 2.5`) without `--allow-not-ready-gate1` before Stage G4 (`SMALL`).
+
+## Verified development status — 2026-12-24
+
+- Added pinned SmolLM Parquet and Software Heritage `python-edu` shard hydration
+  in `scripts/colab_runner.py`, prebuilt `stateful_turns.jsonl` reuse, and
+  streaming low-RAM dataset assembly in `src/auroralm/dataset.py`; the automated
+  test suite passes `220` tests across all architecture, contract, training,
+  MoE, Colab runner and repository-policy suites.
+- Expanded general pretraining `28.8x` into versioned `pilot_gpu_250m_v4`
+  (`249,417` deduplicated documents from `HuggingFaceTB/smollm-corpus` rev
+  `3ba9d605774198c5868892d7a8deda78031a781f`: `175M` FineWeb-Edu `score>=3`,
+  `50M` Cosmopedia-v2, and `25M` SWH-hydrated indentation-preserving Python-Edu
+  `score>=4` tokens; `496,883` train and `53,569` validation `512`-token packed
+  blocks = `~281.83M` packed tokens) while reusing the exact frozen
+  `stateful_turns.jsonl` (`3e596e5a...`).
+- Stage G1 dense base pretraining on `pilot_gpu_250m_v4` (`16,000` base steps +
+  `2,500`-step cosine tail cool-down on Google Colab Pro Tesla T4, `sm_75`,
+  CUDA `13.0`, `float16` + `GradScaler`, recorded in
+  [STAGE_G1_250M_READINESS_REPORT.md](STAGE_G1_250M_READINESS_REPORT.md) and
+  [benchmarks/stage_g1_250m_readiness_results.json](benchmarks/stage_g1_250m_readiness_results.json))
+  eliminated post-step-5000 overfitting completely (`32/32` base + `10/10`
+  cool-down monotonic evaluations), halving general validation perplexity from
+  `77.67` to `38.60` (`val_loss = 3.653158` vs `3.662258` / `38.95` on
+  `control_pilot`; `plateau_pass = True` at `0.005352 <= 0.01`; `0 / 778`
+  16-word memorisation shingle matches across all six qualitative suites;
+  `Gate 2 = PASS`).
+- Blinded 12-item human Gate 1 scoring (`auroralm-base-readiness-v1`) returned
+  `Gate 1 = NOT_READY` (`pilot_cooldown` means `0.4167 / 1.1667 / 0.7500` and
+  `control_pilot` means `0.9167 / 1.0833 / 0.9167` vs `>= 2.5` threshold),
+  proving that at `~30.5` unique tokens per active parameter, open-ended
+  multi-clause semantic coherence is strictly capacity-bound by `PILOT`'s
+  `8,350,976`-parameter (`hidden_size=256`, `6`-layer) backbone rather than
+  data-starved, motivating Stage G4 scale-up (`SMALL`, `hidden_size=768`,
+  `num_layers=12`).
