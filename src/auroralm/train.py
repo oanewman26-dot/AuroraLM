@@ -50,10 +50,16 @@ import torch.nn.functional as F
 from auroralm.config import (
     ACTIVATION_CEILING,
     CONTROL_PILOT,
+    CONTROL_SMALL,
+    CONTROL_SMALL_8K,
     MOE_PILOT,
+    MOE_SMALL,
+    MOE_SMALL_8K,
     PILOT,
     REGULATOR_COUNT,
     REGULATOR_NAMES,
+    SMALL,
+    SMALL_8K,
     AuroraLMConfig,
 )
 from auroralm.dataset import (
@@ -92,6 +98,12 @@ MODEL_CONFIG_PRESETS: dict[str, AuroraLMConfig] = {
     "pilot": PILOT,
     "control_pilot": CONTROL_PILOT,
     "moe_pilot": MOE_PILOT,
+    "small": SMALL,
+    "control_small": CONTROL_SMALL,
+    "moe_small": MOE_SMALL,
+    "small_8k": SMALL_8K,
+    "control_small_8k": CONTROL_SMALL_8K,
+    "moe_small_8k": MOE_SMALL_8K,
 }
 
 _UPCYCLE_SHARED_MODEL_KEYS: tuple[str, ...] = (

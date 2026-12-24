@@ -12,8 +12,14 @@ import torch
 
 from auroralm.config import (
     ACTIVATION_CEILING,
+    CONTROL_SMALL,
+    CONTROL_SMALL_8K,
     MOE_PILOT,
+    MOE_SMALL,
+    MOE_SMALL_8K,
     REGULATOR_NAMES,
+    SMALL,
+    SMALL_8K,
     AuroraLMConfig,
 )
 from auroralm.dataset import (
@@ -819,6 +825,33 @@ class TestTrainingPipeline(unittest.TestCase):
         self.assertEqual(parsed.router_z_loss_weight, 0.005)
         self.assertEqual(parsed.state_prior_scale, 0.15)
         self.assertEqual(parsed.dense_ablation_receipt, Path("runs/dense_pilot"))
+
+    def test_stage_g4_small_presets_cli_and_pinned_8k_tokenizer_contract(self) -> None:
+        from auroralm.train import _UPCYCLE_SHARED_MODEL_KEYS, validate_model_config
+
+        expected = {
+            "small": SMALL,
+            "control_small": CONTROL_SMALL,
+            "moe_small": MOE_SMALL,
+            "small_8k": SMALL_8K,
+            "control_small_8k": CONTROL_SMALL_8K,
+            "moe_small_8k": MOE_SMALL_8K,
+        }
+        for preset_name, preset_cfg in expected.items():
+            self.assertIs(MODEL_CONFIG_PRESETS[preset_name], preset_cfg)
+            validate_model_config(preset_cfg)
+            parsed = _build_parser().parse_args(
+                ["--run-dir", f"runs/{preset_name}", "--model-config", preset_name]
+            )
+            self.assertEqual(parsed.model_config, preset_name)
+
+        pinned_tokenizer = AuroraTokenizer.load(Path("artifacts/aurora_bpe_8192_v1"))
+        for cfg_8k in (SMALL_8K, CONTROL_SMALL_8K, MOE_SMALL_8K):
+            pinned_tokenizer.validate_config(cfg_8k)
+
+        for key in _UPCYCLE_SHARED_MODEL_KEYS:
+            self.assertEqual(getattr(SMALL_8K, key), getattr(MOE_SMALL_8K, key))
+            self.assertEqual(getattr(SMALL, key), getattr(MOE_SMALL, key))
 
     def test_moe_training_reduces_loss_updates_experts_and_keeps_pure_ce_eval(self):
         with tempfile.TemporaryDirectory() as temporary:
